@@ -1,0 +1,231 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { createHmac } from 'node:crypto';
+import { rmSync } from 'node:fs';
+import { once } from 'node:events';
+import { connectors, googleTranslation } from './integrations.mjs';
+
+import { openNeonWorkspace, newWorkspace } from './workspace-store.mjs';
+
+test('Neon 儲存：重啟保留資料、比較版本、防止匯入覆蓋',async()=>{
+  let row;
+  const fake={async query(statement,params){
+    if(statement.includes('CREATE TABLE'))return [];
+    if(statement.startsWith('INSERT')){
+      row??={revision:0,document:JSON.parse(params[0])};
+      return [];
+    }
+    if(statement.startsWith('SELECT'))return [structuredClone(row)];
+    if(statement.startsWith('UPDATE')){
+      if(row.revision!==params[1])return [];
+      if(statement.includes('jsonb_array_length')&&['accounts','members','conversations'].some(name=>row.document[name].length))return [];
+      row={revision:row.revision+1,document:JSON.parse(params[0])};
+      return [{revision:String(row.revision)}];
+    }
+    throw new Error('Unexpected query');
+  }};
+  const opened=()=>openNeonWorkspace('postgresql://test:fake@example.test/veloce',newWorkspace(),{connect:()=>fake});
+  const first=await opened();
+  const stale=await opened();
+  first.data.members.push({id:'primary',role:'主帳戶'});
+  first.data.accounts.push({id:'1',assignee:'primary'});
+  first.data.conversations.push({id:'1',messages:[{text:'仍然保存'}]});
+  await first.save(first.data);
+  await assert.rejects(stale.save(stale.data),/其他程序更新/);
+  const restarted=await opened();
+  assert.equal(restarted.data.members[0].id,'primary');
+  assert.equal(restarted.data.accounts[0].assignee,'primary');
+  assert.equal(restarted.data.conversations[0].messages[0].text,'仍然保存');
+  await assert.rejects(restarted.importIntoEmpty(newWorkspace()),/匯入已取消/);
+  row=undefined;
+  const empty=await opened();
+  await empty.importIntoEmpty(restarted.data);
+  const migrated=await opened();
+  assert.deepEqual(migrated.data,restarted.data);
+});
+
+
+test('本機身分：建立主帳戶、一次性邀請、子帳戶隔離與即時停用',async t=>{
+  const port=4179;
+  const origin='http://127.0.0.1:'+port;
+  const store=new URL('./.local/workspace-test.json',import.meta.url);
+  rmSync(store,{force:true});
+  const child=spawn(process.execPath,['server.mjs'],{
+    cwd:new URL('./',import.meta.url),
+    env:{...process.env,AUTH_MODE:'local',DEMO_TEST:'1',DEMO_PORT:String(port),TRANSLATION_APPROVED:'0'},
+  });
+  t.after(async()=>{child.kill();if(child.exitCode===null&&child.signalCode===null)await once(child,'exit');rmSync(store,{force:true});});
+  const signal=AbortSignal.timeout(10000);
+  await once(child.stdout,'data',{signal});
+  const request=(path,payload,token,source=origin)=>fetch(origin+path,{
+    signal,method:payload===undefined?'GET':'POST',
+    headers:{origin:source,'content-type':'application/json',...(token?{authorization:'Bearer '+token}:{})},
+    body:payload===undefined?undefined:JSON.stringify(payload),
+  });
+  const primary={name:'Primary',email:'main@example.test',password:'fictitious-strong-pass! 1'};
+  assert.deepEqual(await (await request('/api/auth')).json(),{mode:'local',needsSetup:true});
+  assert.match(await (await request('/')).text(),/href="\/register"/);
+  assert.match(await (await request('/')).text(),/href="\/downloads\/Veloce-Desktop\.exe"/);
+  for(const page of ['/register','/login','/invite','/dashboard']){
+    const html=await request(page);
+    assert.equal(html.status,200);
+    assert.match(await html.text(),/src="\/app\.js"/);
+  }
+  const download=await request('/downloads/Veloce-Desktop.exe');
+  assert.equal(download.status,200);
+  assert.match(download.headers.get('content-disposition'),/Veloce-Desktop\.exe/);
+  assert.equal(Buffer.from(await download.arrayBuffer()).subarray(0,2).toString(),'MZ');
+  assert.equal((await request('/api/setup',primary,undefined,'http://unrelated.example.test')).status,403);
+  assert.equal((await request('/api/setup',{...primary,password:'short'})).status,400);
+  const contenders=await Promise.all([request('/api/setup',primary),request('/api/setup',primary)]);
+  assert.deepEqual(contenders.map(item=>item.status).sort(),[200,409]);
+  const {token:main}=await contenders.find(item=>item.ok).json();
+  assert.equal((await request('/api/login',{id:'hsu'})).status,401);
+  assert.equal((await request('/api/login',{...primary,password:'wrong'})).status,401);
+  const result=await request('/api/login',{email:'MAIN@example.test',password:primary.password});
+  assert.equal(result.status,200);
+  const member={name:'Operator',email:'member@example.test',password:'fictitious-strong-pass! 2'};
+  const invite=await (await request('/api/invitations',{email:member.email},main)).json();
+  const accepted=await request('/api/invitation/accept',{...member,code:invite.code});
+  assert.equal(accepted.status,200);
+  const {user:sub,token:subToken}=await accepted.json();
+  assert.equal(sub.role,'子帳戶');
+  assert.equal((await request('/api/invitation/accept',{...member,code:invite.code})).status,400);
+  assert.equal((await request('/api/members',undefined,subToken)).status,403);
+  assert.equal((await request('/api/invitations',{email:'no@example.test'},subToken)).status,403);
+  assert.equal((await request('/api/state',undefined,subToken)).status,200);
+  const directory=await (await request('/api/members',undefined,main)).json();
+  assert.equal(directory.members.length,2);
+  assert.ok(directory.members.every(person=>!person.hash&&!person.salt));
+  const {account}=await (await request('/api/accounts',{platform:'Instagram',handle:'@verified_demo',alias:''},subToken)).json();
+  const disable='/api/members/'+sub.id+'/status';
+  assert.equal((await request(disable,{disabled:true},main)).status,200);
+  assert.equal((await request('/api/state',undefined,subToken)).status,401);
+  assert.equal((await request('/api/login',member)).status,401);
+  assert.equal((await (await request('/api/state',undefined,main)).json()).accounts.find(item=>item.id===account.id).assignee,null);
+  assert.equal((await request('/api/accounts/'+account.id+'/assignment',{assignee:sub.id},main)).status,400);
+  assert.equal((await request(disable,{disabled:false},main)).status,200);
+  const again=await (await request('/api/login',member)).json();
+  assert.notEqual(again.token,subToken);
+  assert.equal((await (await request('/api/state',undefined,again.token)).json()).accounts.length,0);
+});
+
+test('展示 API：帳號承接、分配、隔離、草稿、原文發送、去重、翻譯', async t => {
+  const origin='http://127.0.0.1:4178';
+  const state=new URL('./.local/test.json',import.meta.url);
+  rmSync(state,{force:true});
+  const child=spawn(process.execPath,['server.mjs'],{cwd:new URL('./',import.meta.url),env:{...process.env,DEMO_TEST:'1',DEMO_PORT:'4178'}});
+  t.after(async()=>{child.kill();if(child.exitCode===null && child.signalCode===null)await once(child,'exit');rmSync(state,{force:true});});
+  const timeout=AbortSignal.timeout(8000);
+  await once(child.stdout,'data',{signal:timeout});
+  async function request(path,token,payload) {
+    return fetch(origin+path,{signal:timeout,headers:{origin,authorization:token?'Bearer '+token:'','content-type':'application/json'},method:payload===undefined?'GET':'POST',body:payload===undefined?undefined:JSON.stringify(payload)});
+  }
+  const login=async id=>(await (await request('/api/login',null,{id})).json()).token;
+  const [lin,chen,main]=await Promise.all(['lin','chen','hsu'].map(login));
+  const path='/api/conversations/2';
+  assert.equal((await request('/api/state')).status,401);
+  assert.equal((await request('/api/events')).status,401);
+  assert.equal((await request('/api/conversations/6',chen)).status,404);
+  assert.equal((await request('/api/conversations/6/export',chen)).status,404);
+  const fullExport=await request('/api/conversations/1/export',lin);
+  assert.match(fullExport.headers.get('content-disposition'),/conversation-1\.txt/);
+  assert.match(await fullExport.text(),/想了解工作室的拍攝方案。/);
+  assert.deepEqual(await (await request('/api/search?q=%E6%8B%8D%E6%94%9D%E6%96%B9%E6%A1%88',lin)).json(),['1']);
+  assert.deepEqual(await (await request('/api/search?q=confirm%20the%20total',chen)).json(),[]);
+  const initial=await (await request('/api/state',main)).json();
+  assert.deepEqual(initial.conversations.filter(c=>c.name==='Olivia Bennett').map(c=>c.accountId),['1','2']);
+  const initialLin=await (await request('/api/state',lin)).json();
+  assert.deepEqual(initialLin.accounts.map(a=>a.id),['1','5']);
+  const version=async()=> (await (await request(path,main)).json()).version;
+  const before=await version();
+  const assignment='/api/accounts/2/assignment';
+  assert.equal((await request(assignment,chen,{assignee:'lin'})).status,403);
+  assert.equal((await request(path+'/claim',chen,{version:before})).status,404);
+  const subscriptions=new AbortController();
+  const stream=await fetch(origin+'/api/events',{headers:{authorization:'Bearer '+chen},signal:subscriptions.signal});
+  t.after(()=>subscriptions.abort());
+  const reader=stream.body.getReader();
+  await reader.read();
+  assert.equal((await request(path+'/draft',chen,{text:'舊承接人草稿'})).status,200);
+  assert.equal((await request(assignment,main,{assignee:'lin'})).status,200);
+  assert.match(new TextDecoder().decode((await reader.read()).value),/update/);
+  await reader.cancel();
+  const after=await version();
+  assert.ok(after>before);
+  assert.equal((await request(path+'/send',chen,{version:after,text:'不得發送',requestId:'blocked-request'})).status,404);
+  assert.equal((await request(path+'/export',chen)).status,404);
+  assert.equal((await request('/api/conversations/4',chen)).status,404);
+  assert.equal((await (await request('/api/conversations/4',lin)).json()).owner,'lin');
+  const next=lin;
+  assert.equal((await (await request(path,next)).json()).draft,'');
+  const text='  Friday 可以。\n第二行  ';
+  const payload={version:after,text,requestId:'same-request'};
+  const results=await Promise.all([request(path+'/send',next,payload),request(path+'/send',next,payload)]);
+  assert.ok(results.every(r=>r.ok));
+  assert.deepEqual(await results[0].json(),await results[1].json());
+  assert.equal((await (await request(path,next)).json()).messages.at(-1).text,text);
+  const demoReply=await request(path+'/send',next,{version:await version(),text:'Friday works for me.',requestId:'translate-reply'});
+  assert.equal(demoReply.status,200);
+  await Promise.all([request(path+'/simulate',lin,{eventId:'repeat-event',phrase:3}),request(path+'/simulate',main,{eventId:'repeat-event',phrase:3})]);
+  const pending=await (await request(path,next)).json();
+  assert.equal(pending.messages.at(-1).translation,undefined);
+  await new Promise(resolve=>setTimeout(resolve,1000));
+  const translated=await (await request(path,next)).json();
+  assert.equal(translated.messages.at(-1).translation,'你好！請問可以在星期六送貨嗎？');
+  assert.equal(translated.messages.find(m=>m.text==='Friday works for me.').translation,'我星期五可以。');
+  assert.match(await (await request(path+'/export',next)).text(),/Friday works for me\.\r\n譯文 \(zh-Hant\) 我星期五可以。/);
+  assert.equal(translated.messages.filter(m=>m.text?.startsWith('Bonjour')).length,1);
+  assert.equal((await request(path+'/send',next,{version:after,text:'stale',requestId:'stale-request'})).status,409);
+  assert.equal((await request('/api/settings',lin,{language:'zh-Hans'})).status,403);
+  assert.equal((await request('/api/settings',main,{language:'zh-Hans'})).status,200);
+  await request(path+'/simulate',lin,{eventId:'simplified-incoming',phrase:1});
+  await request(path+'/send',next,{version:await version(),text:'Yes, Friday at 3 PM works for us.',requestId:'simplified-reply'});
+  await new Promise(resolve=>setTimeout(resolve,1000));
+  const simplified=await (await request(path,next)).json();
+  assert.equal(simplified.messages.find(m=>m.text==='Could we visit the studio around 3 PM?').translation,'我们可以在下午 3 点左右到工作室吗？');
+  assert.equal(simplified.messages.at(-1).translation,'可以，我们星期五下午 3 点有空。');
+  assert.equal(simplified.messages.at(-1).language,'zh-Hans');
+  await request('/api/settings',main,{large:true});
+  assert.equal((await (await request('/api/state',main)).json()).accounts.length,50);
+  await request(assignment,main,{assignee:'chen'});
+  assert.equal((await (await request(path,chen)).json()).draft,'舊承接人草稿');
+  assert.equal((await request(path,lin)).status,404);
+  const created=await request('/api/accounts',chen,{platform:'Instagram',handle:'@chen_demo',alias:'陳柏宇展示'});
+  assert.equal(created.status,201);
+  const {account}=await created.json();
+  assert.equal(account.assignee,'chen');
+  assert.ok((await (await request('/api/state',main)).json()).accounts.some(a=>a.id===account.id));
+  assert.ok(!(await (await request('/api/state',lin)).json()).accounts.some(a=>a.id===account.id));
+  assert.equal((await request('/api/accounts',lin,{platform:'Instagram',handle:'CHEN_DEMO',alias:''})).status,409);
+  assert.equal((await request('/api/logout',chen,{})).status,200);
+  assert.equal((await request('/api/state',chen)).status,401);
+  assert.equal((await request('/api/state',lin)).status,200);
+});
+test('連接器契約：驗證原始簽章、隔離回音、保留原文與未知結果', async()=>{
+  const raw=Buffer.from('{"object":"page"}');
+  const signature='sha256='+createHmac('sha256','mock').update(raw).digest('hex');
+  assert.ok(connectors.Facebook.verify(raw,signature,'mock'));
+  assert.ok(!connectors.Facebook.verify(raw,signature,'bad'));
+  const events=connectors.Facebook.parse({object:'page',entry:[{id:'1',messaging:[{sender:{id:'1'},recipient:{id:'2'},message:{mid:'m',is_echo:true,text:'a'}}]}]});
+  assert.equal(events[0].direction,'echo');
+  let sent;
+  const result=await connectors.Facebook.sendText({account:'1',version:'v27.0',token:'mock',recipient:'2',text:' 保留文字 '},async(url,options)=>{
+    sent=[url,JSON.parse(options.body)];
+    return Response.json({message_id:'m'});
+  });
+  assert.equal(result.state,'accepted');
+  assert.equal(sent[1].message.text,' 保留文字 ');
+  assert.equal((await connectors.Instagram.sendText({account:'1',version:'v27.0',token:'mock',recipient:'2',text:'a'},async()=>{throw new Error('timeout');})).state,'unknown');
+});
+test('翻譯供應商契約：僅傳單則純文字並要求管理員核准',async()=>{
+  assert.throws(()=>googleTranslation({project:'demo',token:async()=>''}));
+  const provider=googleTranslation({project:'demo',approved:true,token:async()=>'mock',transport:async(_url,options)=>{
+    assert.deepEqual(JSON.parse(options.body),{contents:['A $120\nhttps://example.com'],mimeType:'text/plain',targetLanguageCode:'zh-TW'});
+    return Response.json({translations:[{translatedText:'A $120\nhttps://example.com'}]});
+  }});
+  assert.equal(await provider.translate('A $120\nhttps://example.com','zh-Hant'),'A $120\nhttps://example.com');
+});
+
+

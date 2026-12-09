@@ -1,0 +1,434 @@
+import { createServer } from 'node:http';
+import { readFileSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import { resolve, sep } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { googleTranslation, offlineTranslation } from './integrations.mjs';
+
+const translationProvider = process.env.TRANSLATION_APPROVED === '1'
+  ? googleTranslation({
+    approved: true,
+    project: process.env.GOOGLE_CLOUD_PROJECT,
+    token: async () => {
+      if (!process.env.GOOGLE_TRANSLATION_ACCESS_TOKEN) throw new Error('缺少翻譯服務存取權杖');
+      return process.env.GOOGLE_TRANSLATION_ACCESS_TOKEN;
+    },
+  })
+  : offlineTranslation;
+import { seed, staff as demoStaff, platforms, phrases } from './seed.mjs';
+import { accountAuth, publicMember } from './auth.mjs';
+import { newWorkspace, openNeonWorkspace } from './workspace-store.mjs';
+
+const directory = process.env.VELOCE_DATA_DIR
+  ?pathToFileURL(resolve(process.env.VELOCE_DATA_DIR)+sep)
+  :new URL('./.local/', import.meta.url);
+const localAuth=process.env.AUTH_MODE==='local';
+const renderHosted=process.env.RENDER==='true';
+const databaseUrl=process.env.DATABASE_URL;
+if(renderHosted && (!localAuth || !databaseUrl || !process.env.RENDER_EXTERNAL_URL))throw new Error('Render 需要工作區模式、DATABASE_URL 及公開 HTTPS 網址');
+if(databaseUrl && !localAuth)throw new Error('Neon 儲存僅適用於工作區模式');
+if(localAuth && process.env.DEMO_CONTAINER==='1')throw new Error('本機登入模式僅供本機使用');
+const stateFile = new URL(process.env.DEMO_TEST === '1' ? (localAuth?'workspace-test.json':'test.json') : (localAuth?'workspace.json':'demo.json'), directory);
+const port = Number(renderHosted?(process.env.PORT||10000):process.env.DEMO_PORT || (localAuth?4174:4173));
+const localOrigin = 'http://127.0.0.1:'+port;
+const siteUrl=process.env.SITE_ORIGIN || (renderHosted?process.env.RENDER_EXTERNAL_URL:null);
+const siteOrigin=siteUrl?new URL(siteUrl):null;
+if(siteOrigin && (!localAuth || siteOrigin.protocol!=='https:' || siteOrigin.href!==siteOrigin.origin+'/'))throw new Error('SITE_ORIGIN 必須是 HTTPS 網站來源');
+const origin=siteOrigin?.origin??localOrigin;
+const behindProxy=process.env.VELOCE_PROXY_CONTAINER==='1';
+if(behindProxy && !siteOrigin)throw new Error('反向代理容器需要 SITE_ORIGIN');
+const bind = process.env.DEMO_CONTAINER === '1' || behindProxy || renderHosted ? '0.0.0.0' : '127.0.0.1';
+let workspaceStore;
+let db;
+if(databaseUrl){
+  try{workspaceStore=await openNeonWorkspace(databaseUrl,newWorkspace());}
+  catch{throw new Error('無法載入 Neon 工作區，請檢查資料庫連線與權限');}
+  db=workspaceStore.data;
+}else{
+  mkdirSync(directory,{recursive:true});
+  try{db=JSON.parse(readFileSync(stateFile,'utf8'));}
+  catch(error){if(error.code!=='ENOENT')throw error;db=localAuth?newWorkspace():seed();}
+}
+const staff=localAuth?db.members:demoStaff;
+const setupKey=process.env.SITE_SETUP_KEY_FILE
+  ?readFileSync(process.env.SITE_SETUP_KEY_FILE,'utf8').trim()
+  :process.env.SITE_SETUP_KEY;
+if(siteOrigin && staff.length===0 && (setupKey?.length??0)<24)throw new Error('首次部署須設定至少 24 字元的 SITE_SETUP_KEY');
+const setupDigest=value=>createHash('sha256').update(typeof value==='string'?value:'').digest();
+const auth=localAuth?accountAuth(db):null;
+const sessions = new Map();
+const watchers = new Set();
+const ttl = 8*60*60*1000;
+const privileged = user => user.role==='主帳戶';
+const findAccount = id => db.accounts.find(account=>account.id===id);
+const visible = account => !account.sampleOnly || db.large;
+const authorized = (user,account) => account && visible(account) && (privileged(user) || account.assignee===user.id);
+const initialAssignments=['lin','chen','chen','wu','lin',null];
+for(const account of db.accounts){
+  if(Object.hasOwn(account,'assignee')) continue;
+  account.assignee=initialAssignments[Number(account.id)-1]??null;
+  account.sampleOnly=Number(account.id)>6;
+  for(const c of db.conversations.filter(item=>item.accountId===account.id)){
+    c.owner=account.assignee;
+    if(c.state!=='done') c.state=c.owner?'active':'new';
+    c.version++;
+  }
+}
+const sessionToken = req => req.headers.authorization?.match(/^Bearer ([\w-]+)$/)?.[1];
+const current = req => {
+  const token=sessionToken(req);
+  const session=sessions.get(token);
+  if(!session || session.expires<Date.now() || session.user.disabled){sessions.delete(token);return null;}
+  return session.user;
+};
+let storageFault=false;
+let stateQueue=Promise.resolve();
+function withState(task){
+  if(!workspaceStore)return task();
+  const pending=stateQueue.then(task);
+  stateQueue=pending.catch(()=>{});
+  return pending;
+}
+async function persist(){
+  if(workspaceStore){
+    try{await workspaceStore.save(db);return;}
+    catch{
+      storageFault=true;
+      for(const watcher of watchers)watcher.res.end();
+      throw Object.assign(new Error('工作區資料庫暫時無法儲存'),{status:503});
+    }
+  }
+  const temp=new URL(stateFile.href+'.tmp');
+  writeFileSync(temp,JSON.stringify(db),{mode:0o600});
+  renameSync(temp,stateFile);
+}
+function notify(ids, previousAssignee){
+  for(const watcher of watchers) if(!ids || watcher.user.id===previousAssignee || ids.some(id=>authorized(watcher.user,findAccount(id)))) watcher.res.write('data: update\n\n');
+}
+async function commit(ids,previousAssignee){await persist();notify(ids,previousAssignee);}
+function requireRule(ok,status,message){if(!ok)throw Object.assign(new Error(message),{status});}
+const accountFor = c => findAccount(c.accountId);
+const keyFor = (user,c) => [user.id,c.accountId,c.id].join('/');
+const block = c => accountFor(c).mode==='expired'?'帳號授權已失效':c.blocked;
+const conversationFor = (user,id) => {
+  const c=db.conversations.find(item=>item.id===id);
+  requireRule(c && authorized(user,accountFor(c)),404,'找不到對話');
+  return c;
+};
+const json = (res,data,status=200) => {
+  res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'});
+  res.end(JSON.stringify(data));
+};
+function signIn(res,user){
+  const token=randomUUID();
+  sessions.set(token,{user,expires:Date.now()+ttl});
+  for(const [key,session] of sessions) if(session.expires<Date.now()) sessions.delete(key);
+  return json(res,{user:publicMember(user),token});
+}
+function revokeSessions(user){
+  const tokens=new Set();
+  for(const [token,session] of sessions)if(session.user.id===user.id){tokens.add(token);sessions.delete(token);}
+  for(const watcher of watchers)if(tokens.has(watcher.token))watcher.res.end();
+}
+async function body(req){
+  let input='';
+  for await (const chunk of req) {input+=chunk;requireRule(input.length<=32768,413,'內容過長');}
+  try {return JSON.parse(input||'{}');} catch {requireRule(false,400,'無法讀取資料');}
+}
+function audit(user,c,action){
+  db.audit.push({at:Date.now(),by:user.id,conversationId:c.id,accountId:c.accountId,action});
+}
+const translationJobs=new Set();
+const eligible=(m,lang)=>m.text && /\p{L}/u.test(m.text) && !/^https?:\/\/\S+$/i.test(m.text.trim()) && !(lang==='zh-Hant' && /\p{Script=Han}/u.test(m.text));
+async function translate(c,m,lang=m.language||db.language){
+  const key=[c.id,m.id,lang].join('/');
+  if(translationJobs.has(key) || !m.text || m.language===lang && m.translation) return;
+  if(!eligible(m,lang)) return;
+  translationJobs.add(key);
+  try {
+    const ready=await withState(async()=>{
+      if(storageFault)return false;
+      m.language=lang;
+      if(m.translationState!=='pending'){m.translationState='pending';await commit([c.accountId]);}
+      return true;
+    });
+    if(!ready)return;
+    const result=await translationProvider.translate(m.text,lang).catch(()=>null);
+    await withState(async()=>{
+      if(storageFault)return;
+      m.translation=result===m.text?null:result;
+      m.translationState=result===null?'failed':'ready';
+      await commit([c.accountId]);
+    });
+  }catch{
+    if(!storageFault)console.error('翻譯狀態無法儲存');
+  }finally{translationJobs.delete(key);}
+}
+const assets={'/':['index.html','text/html'],'/i18n.js':['i18n.js','text/javascript'],'/app.js':['app.js','text/javascript'],'/style.css':['style.css','text/css']};
+const websiteAssets={'/':['site.html','text/html'],'/site.css':['site.css','text/css'],'/register':['index.html','text/html'],'/login':['index.html','text/html'],'/invite':['index.html','text/html'],'/dashboard':['index.html','text/html']};
+
+async function dispatch(req,res){
+  res.setHeader('X-Content-Type-Options','nosniff');
+  res.setHeader('Referrer-Policy','no-referrer');
+  res.setHeader('Content-Security-Policy',"default-src 'self'; object-src 'none'; frame-ancestors 'none'");
+  try{
+    const url=new URL(req.url,origin);
+    const path=url.pathname;
+    if(path==='/healthz' && req.method==='GET')return json(res,{status:storageFault?'unavailable':'ok'},storageFault?503:200);
+    if(siteOrigin)requireRule(req.headers.host===siteOrigin.host,421,'網站來源不符');
+    if(path.startsWith('/api/'))requireRule(!storageFault,503,'工作區資料庫暫時無法儲存');
+    const asset=(localAuth?Object.getOwnPropertyDescriptor(websiteAssets,path)?.value:null) || Object.getOwnPropertyDescriptor(assets,path)?.value;
+    if(asset && req.method==='GET'){
+      const [file,mime]=asset;
+      res.writeHead(200,{'Content-Type':mime+'; charset=utf-8'});
+      return res.end(readFileSync(new URL('./public/'+file,import.meta.url)));
+    }
+    if(localAuth && path==='/downloads/Veloce-Desktop.exe' && req.method==='GET'){
+      if(siteOrigin){
+        let launcherOrigin;
+        try{launcherOrigin=readFileSync(new URL('./public/downloads/desktop.origin',import.meta.url),'utf8').trim();}
+        catch(error){if(error.code!=='ENOENT')throw error;}
+        requireRule(launcherOrigin===siteOrigin.origin,503,'請先建置適用於此網域的桌面版');
+      }
+      let binary;
+      try{binary=readFileSync(new URL('./public/downloads/Veloce-Desktop.exe',import.meta.url));}
+      catch(error){if(error.code==='ENOENT')return json(res,{error:'桌面版尚未建置'},503);throw error;}
+      res.writeHead(200,{
+        'Content-Type':'application/octet-stream','Content-Length':binary.length,
+        'Content-Disposition':'attachment; filename="Veloce-Desktop.exe"',
+      });
+      return res.end(binary);
+    }
+    if(req.method==='POST') requireRule(req.headers.origin===origin,403,'來源驗證失敗');
+    if(path==='/api/auth' && req.method==='GET'){
+      return json(res,{mode:localAuth?'local':'demo',needsSetup:localAuth&&staff.length===0,...(siteOrigin?{setupKeyRequired:true}:{})});
+    }
+    if(path==='/api/login' && req.method==='POST'){
+      const values=await body(req);
+      const user=localAuth?await auth.login(values):staff.find(item=>item.id===values.id);
+      requireRule(user,400,'請選擇展示員工');
+      return signIn(res,user);
+    }
+    if(localAuth && (path==='/api/setup'||path==='/api/invitation/accept') && req.method==='POST'){
+      const values=await body(req);
+      if(path==='/api/setup' && siteOrigin && staff.length===0)requireRule(timingSafeEqual(setupDigest(values.setupKey),setupDigest(setupKey)),403,'工作區啟用碼無效');
+      const member=await (path==='/api/setup'?auth.setup(values):auth.accept(values));
+      await commit();
+      return signIn(res,member);
+    }
+    const user=current(req);
+    requireRule(user,401,'請選擇展示員工');
+    if(path==='/api/logout' && req.method==='POST'){
+      const token=sessionToken(req);
+      sessions.delete(token);
+      for(const watcher of watchers) if(watcher.token===token) watcher.res.end();
+      return json(res,{});
+    }
+    if(localAuth && path==='/api/members' && req.method==='GET'){
+      requireRule(privileged(user),403,'只有主帳戶可以管理子帳戶');
+      return json(res,{members:staff.map(member=>publicMember(member,true))});
+    }
+    if(localAuth && path==='/api/invitations' && req.method==='POST'){
+      requireRule(privileged(user),403,'只有主帳戶可以管理子帳戶');
+      const {email}=await body(req);
+      const invite=auth.invite(email);
+      await persist();
+      return json(res,invite,201);
+    }
+    const memberStatus=path.match(/^\/api\/members\/([\w-]+)\/status$/);
+    if(localAuth && memberStatus && req.method==='POST'){
+      requireRule(privileged(user),403,'只有主帳戶可以管理子帳戶');
+      const {disabled}=await body(req);
+      const member=staff.find(person=>person.id===memberStatus[1] && person.role==='子帳戶');
+      requireRule(member && typeof disabled==='boolean',400,'請選擇有效的子帳戶');
+      member.disabled=disabled;
+      if(disabled){
+        for(const account of db.accounts.filter(a=>a.assignee===member.id)){
+          account.assignee=null;
+          for(const c of db.conversations.filter(item=>item.accountId===account.id)){
+            c.owner=null;
+            if(c.state!=='done') c.state='new';
+            c.version++;
+            audit(user,c,'account-assignment');
+          }
+        }
+        revokeSessions(member);
+      }
+      await commit();
+      return json(res,{member:publicMember(member,true)});
+    }
+    if(path==='/api/events' && req.method==='GET'){
+      res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-cache','Connection':'keep-alive'});
+      res.write('data: connected\n\n');
+      const watcher={user,res,token:sessionToken(req)};
+      watchers.add(watcher);
+      const timer=setInterval(()=>current(req)?res.write(': heartbeat\n\n'):res.end(),15000);
+      res.on('close',()=>{clearInterval(timer);watchers.delete(watcher);});
+      return;
+    }
+    if(path==='/api/search' && req.method==='GET'){
+      const term=url.searchParams.get('q')?.trim().toLocaleLowerCase().slice(0,120);
+      const matches=term?db.conversations.filter(c=>authorized(user,accountFor(c)) && c.messages.some(m=>[m.text,m.translation,m.type].some(value=>value?.toLocaleLowerCase().includes(term)))).map(c=>c.id):[];
+      return json(res,matches);
+    }
+    if(path==='/api/state' && req.method==='GET'){
+      const accounts=db.accounts.filter(a=>authorized(user,a));
+      const conversations=db.conversations.filter(c=>authorized(user,accountFor(c))).sort((a,b)=>b.at-a.at).map(c=>{
+        const {messages,...summary}=c;
+        const seen=db.read[user.id]?.[c.id]||0;
+        return {...summary,unread:messages.slice(seen).filter(m=>m.direction==='in').length,last:messages.at(-1),blocked:block(c)};
+      });
+      return json(res,{user:publicMember(user),staff:staff.map(person=>({...publicMember(person),disabled:!!person.disabled})),accounts,conversations,platforms,large:db.large,language:db.language});
+    }
+    if(path==='/api/accounts' && req.method==='POST'){
+      const {platform,handle,alias}=await body(req);
+      requireRule(Object.hasOwn(platforms,platform) && typeof handle==='string' && handle.trim() && handle.length<=80 && typeof alias==='string' && alias.length<=80,400,'請輸入有效的社群帳號');
+      requireRule(!db.accounts.some(a=>a.platform===platform && a.handle.replace(/^@/,'').toLowerCase()===handle.trim().replace(/^@/,'').toLowerCase()),409,'此社群帳號已加入工作區');
+      const id=String(Math.max(0,...db.accounts.map(a=>Number(a.id)))+1);
+      const account={id,platform,handle:handle.trim(),alias:alias.trim(),mode:'ready',assignee:user.id,addedBy:user.id,sampleOnly:false};
+      db.accounts.push(account);
+      const conversationId=String(Math.max(0,...db.conversations.map(c=>Number(c.id)))+1);
+      const at=Date.now();
+      db.conversations.push({id:conversationId,accountId:id,name:'Alex Morgan',color:'blue',owner:user.id,state:'active',version:1,at,messages:[{id:randomUUID(),direction:'in',at,text:'你好！我想了解你們提供的服務。'}]});
+      await commit([id]);
+      return json(res,{account},201);
+    }
+    const assignment=path.match(/^\/api\/accounts\/(\d+)\/assignment$/);
+    if(assignment && req.method==='POST'){
+      requireRule(privileged(user),403,'只有主帳戶可以分配社群帳號');
+      const {assignee}=await body(req);
+      const account=findAccount(assignment[1]);
+      requireRule(account && visible(account),404,'找不到社群帳號');
+      requireRule(assignee===null || staff.some(person=>person.id===assignee&&!person.disabled),400,'請選擇有效的承接人');
+      const previous=account.assignee;
+      if(previous===assignee)return json(res,{account});
+      account.assignee=assignee;
+      for(const c of db.conversations.filter(item=>item.accountId===account.id)){
+        c.owner=assignee;
+        if(c.state!=='done') c.state=assignee?'active':'new';
+        c.version++;
+        audit(user,c,'account-assignment');
+      }
+      await commit([account.id],previous);
+      return json(res,{account});
+    }
+    if(path==='/api/settings' && req.method==='POST'){
+      const data=await body(req);
+      if(data.language!==undefined){
+        requireRule(privileged(user) && ['zh-Hant','zh-Hans','en'].includes(data.language),403,'無權變更翻譯語言');
+        db.language=data.language;
+      }
+      if(typeof data.large==='boolean'){
+        requireRule(privileged(user),403,'只有主帳戶可以變更展示情境');
+        db.large=data.large;
+      }
+      await commit();
+      return json(res,{});
+    }
+    const match=path.match(/^\/api\/conversations\/(\d+)(?:\/(\w+))?$/);
+    requireRule(match,404,'找不到此功能');
+    const [,id,action]=match;
+    if(req.method==='GET' && action==='export'){
+      const c=conversationFor(user,id);
+      const account=accountFor(c);
+      const lines=[c.name+' · '+account.platform+' · '+account.handle,''];
+      for(const message of c.messages){
+        const author=message.direction==='out'?staff.find(person=>person.id===message.by)?.name||'員工':c.name;
+        lines.push('['+new Date(message.at).toISOString()+'] '+author,message.text??'['+(message.type||'附件')+']');
+        if(message.translation)lines.push('譯文 ('+(message.language||'zh-Hant')+') '+message.translation);
+        lines.push('');
+      }
+      res.writeHead(200,{'Content-Type':'text/plain; charset=utf-8','Content-Disposition':'attachment; filename="conversation-'+c.id+'.txt"','Cache-Control':'no-store'});
+      return res.end('\uFEFF'+lines.join('\r\n'));
+    }
+    if(req.method==='GET' && !action){
+      const c=conversationFor(user,id);
+      const end=Math.max(0,Math.min(c.messages.length,Number(url.searchParams.get('before')??c.messages.length)||0));
+      const limit=url.searchParams.has('before')?12:Math.max(3,Math.min(120,Number(url.searchParams.get('limit'))||3));
+      const start=Math.max(0,end-limit);
+      return json(res,{...c,messages:c.messages.slice(start,end),before:start,blocked:block(c),draft:db.drafts[keyFor(user,c)]||'',history:db.audit.filter(event=>event.conversationId===id).slice(-15)});
+    }
+    requireRule(req.method==='POST',405,'不支援此操作');
+    const data=await body(req);
+    const c=conversationFor(user,id);
+    const account=accountFor(c);
+    const draftKey=keyFor(user,c);
+    const requestKey=[draftKey,data.requestId].join('/');
+    if(action==='send' && db.requests[requestKey]) return json(res,db.requests[requestKey]);
+    if(action==='read'){
+      db.read[user.id]??={};
+      db.read[user.id][id]=Math.max(db.read[user.id][id]||0,Math.min(c.messages.length,Math.max(0,Number(data.seen)||0)));
+      await persist();
+      return json(res,{});
+    }
+    if(action==='draft'){
+      requireRule(typeof data.text==='string' && data.text.length<=4000,400,'草稿最多 4000 字元');
+      db.drafts[draftKey]=data.text;
+      await persist();
+      return json(res,{});
+    }
+    if(action==='retry'){
+      const m=c.messages.find(item=>item.id===data.messageId);
+      requireRule(m?.translationState==='failed',409,'這則訊息目前無法重試');
+      void translate(c,m);
+      return json(res,{});
+    }
+    if(action==='simulate'){
+      requireRule(account.mode==='ready',409,'此帳號目前無法模擬收訊');
+      const eventId=String(data.eventId||randomUUID());
+      const eventKey=[account.id,c.id,eventId].join('/');
+      if(db.events[eventKey]) return json(res,{});
+      const phrase=phrases[Number(data.phrase)] || phrases[1];
+      const m={id:randomUUID(),at:Date.now(),direction:'in',...(data.type==='video'?{type:'影片'}:{text:phrase[0]})};
+      if(eligible(m,db.language)){m.language=db.language;m.translationState='pending';}
+      db.events[eventKey]=m.id;
+      c.messages.push(m);
+      c.at=m.at;
+      if(c.state==='done') c.state=c.owner?'active':'new';
+      c.version++;
+      await commit([c.accountId]);
+      setTimeout(()=>void translate(c,m),160);
+      return json(res,{});
+    }
+    requireRule(c.version===data.version,409,'對話已有更新，請確認新內容後再操作。');
+    if(action==='complete' || action==='reopen'){
+      requireRule(c.owner===user.id || privileged(user),403,'此對話由其他同事處理');
+      c.state=action==='complete'?'done':c.owner?'active':'new';
+    }else if(action==='send'){
+      requireRule(account.assignee===user.id && c.state==='active',403,'只有承接此社群帳號的使用者可以回覆');
+      requireRule(account.mode==='ready' && !block(c),409,block(c)||'此帳號僅能在官網操作');
+      requireRule(typeof data.text==='string' && data.text.trim().length && data.text.length<=4000,400,'請輸入 1 至 4000 字元');
+      requireRule(typeof data.requestId==='string' && /^[a-z0-9-]{8,64}$/i.test(data.requestId),400,'缺少發送請求識別碼');
+      const m={id:randomUUID(),direction:'out',text:data.text,by:user.id,at:Date.now(),accountId:account.id,status:'simulated'};
+      if(eligible(m,db.language)){m.language=db.language;m.translationState='pending';}
+      c.messages.push(m);
+      c.at=m.at;
+      if(m.translationState==='pending') setTimeout(()=>void translate(c,m),160);
+      db.drafts[draftKey]='';
+      db.requests[requestKey]={messageId:m.id};
+    }else requireRule(false,404,'找不到此功能');
+    c.version++;
+    audit(user,c,action);
+    await commit([c.accountId]);
+    return json(res,action==='send'?db.requests[requestKey]:{});
+  }catch(error){
+    if(!error.status) console.error(error.code||error.name);
+    if(!res.headersSent) json(res,{error:error.status?error.message:'本機服務暫時無法處理'},error.status||500);
+    else res.end();
+  }
+}
+export const server=createServer({requestTimeout:15000,headersTimeout:10000,connectionsCheckingInterval:5000},(req,res)=>{
+  if(workspaceStore && req.url.startsWith('/api/'))void withState(()=>dispatch(req,res));
+  else void dispatch(req,res);
+});
+server.listen(port,bind,()=>{
+  console.log('Veloce '+localOrigin);
+  for(const c of db.conversations) for(const m of c.messages){
+    if(m.translationState==='pending') void translate(c,m);
+    else if(m.id==='reply' && !m.translation && !m.translationState) void translate(c,m,'zh-Hant');
+  }
+});
+
+
+
+

@@ -1,0 +1,9 @@
+.local
+.env
+.env.*
+.git
+dist
+node_modules
+**/*.key
+**/*.pem
+

@@ -1,0 +1,12 @@
+services:
+  demo:
+    build: .
+    ports:
+      - "127.0.0.1:4173:4173"
+    environment:
+      DEMO_CONTAINER: "1"
+      DEMO_PORT: "4173"
+    volumes:
+      - demo_data:/app/.local
+volumes:
+  demo_data:

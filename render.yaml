@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: veloce-inbox
+    runtime: docker
+    plan: free
+    healthCheckPath: /healthz
+    autoDeployTrigger: "off"
+    envVars:
+      - key: AUTH_MODE
+        value: local
+      - key: DATABASE_URL
+        sync: false
+      - key: SITE_SETUP_KEY
+        generateValue: true
+

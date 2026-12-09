@@ -1,0 +1,42 @@
+services:
+  veloce:
+    build: .
+    restart: unless-stopped
+    environment:
+      AUTH_MODE: local
+      DEMO_PORT: "4174"
+      VELOCE_PROXY_CONTAINER: "1"
+      SITE_ORIGIN: "https://${VELOCE_DOMAIN:?Set VELOCE_DOMAIN in the deployment environment}"
+      SITE_SETUP_KEY_FILE: /run/secrets/veloce_setup_key
+    secrets:
+      - veloce_setup_key
+    volumes:
+      - workspace_data:/app/.local
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4174/healthz').then(r=>{if(!r.ok)process.exitCode=1}).catch(()=>{process.exitCode=1})"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      veloce:
+        condition: service_healthy
+    environment:
+      VELOCE_DOMAIN: "${VELOCE_DOMAIN:?Set VELOCE_DOMAIN in the deployment environment}"
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./ops/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+secrets:
+  veloce_setup_key:
+    file: "${VELOCE_SETUP_KEY_PATH:?Set VELOCE_SETUP_KEY_PATH to a local secret file}"
+volumes:
+  workspace_data:
+  caddy_data:
+  caddy_config:
+

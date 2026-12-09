@@ -1,0 +1,40 @@
+{
+  "name": "social-inbox",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Veloce社群收件匣本機展示版",
+  "author": "Veloce",
+  "main": "desktop.cjs",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test test.mjs",
+    "desktop": "electron .",
+    "build:win": "electron-builder --win nsis"
+  },
+  "dependencies": {
+    "@neondatabase/serverless": "1.2.2"
+  },
+  "devDependencies": {
+    "electron": "45.7.0",
+    "electron-builder": "^26.0.0"
+  },
+  "build": {
+    "appId": "local.socialinbox.desktop",
+    "productName": "Veloce",
+    "files": [
+      "desktop.cjs",
+      "package.json"
+    ],
+    "win": {
+      "target": "nsis"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "deleteAppDataOnUninstall": false
+    }
+  }
+}
