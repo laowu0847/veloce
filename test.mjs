@@ -1,12 +1,32 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { createHmac } from 'node:crypto';
+import { createHmac, generateKeyPairSync, verify } from 'node:crypto';
 import { rmSync } from 'node:fs';
 import { once } from 'node:events';
-import { connectors, googleTranslation } from './integrations.mjs';
+import { connectors, googleServiceAccountToken, googleTranslation } from './integrations.mjs';
 
 import { openNeonWorkspace, newWorkspace } from './workspace-store.mjs';
+
+test('翻譯服務帳戶：簽署憑證並共用短期權杖',async()=>{
+  const {publicKey,privateKey}=generateKeyPairSync('rsa',{modulusLength:2048});
+  const credentials=JSON.stringify({
+    client_email:'translation@example.test',
+    private_key:privateKey.export({type:'pkcs8',format:'pem'}),
+  });
+  let requests=0;
+  const token=googleServiceAccountToken(credentials,async(url,options)=>{
+    assert.equal(url,'https://oauth2.googleapis.com/token');
+    const [header,claims,signature]=options.body.get('assertion').split('.');
+    assert.ok(verify('RSA-SHA256',Buffer.from(header+'.'+claims),publicKey,Buffer.from(signature,'base64url')));
+    assert.equal(JSON.parse(Buffer.from(claims,'base64url')).scope,'https://www.googleapis.com/auth/cloud-translation');
+    requests++;
+    return Response.json({access_token:'test-access-token',expires_in:3600});
+  });
+  assert.deepEqual(await Promise.all([token(),token()]),['test-access-token','test-access-token']);
+  assert.equal(await token(),'test-access-token');
+  assert.equal(requests,1);
+});
 
 test('TikTok 私訊契約：需授權、原文傳送、明確拒絕與未知結果',async()=>{
   const args={businessId:'ig-independent-business',conversationId:'example-conversation',token:'test-token',text:'  保留原文  '};
@@ -72,6 +92,11 @@ test('本機身分：建立主帳戶、一次性邀請、子帳戶隔離與即�
     const upstream=globalThis.fetch;
     let sent=false;
     globalThis.fetch=async (url,options)=>{
+      if(url==='https://translate.googleapis.com/v3/projects/test-project/locations/global:translateText'){
+        if(options.headers.Authorization!=='Bearer translation-test-token')return Response.json({}, {status:403});
+        const {contents,targetLanguageCode}=JSON.parse(options.body);
+        return Response.json({translations:[{translatedText:targetLanguageCode+': '+contents[0]}]});
+      }
       if(url!=='https://graph.facebook.com/v27.0/123456/messages')return upstream(url,options);
       const data=JSON.parse(options.body);
       if(options.headers.Authorization!=='Bearer test-send-token'||data.recipient.id!=='222')return Response.json({error:{}},{status:403});
@@ -83,7 +108,8 @@ test('本機身分：建立主帳戶、一次性邀請、子帳戶隔離與即�
   `;
   const child=spawn(process.execPath,['--import=data:text/javascript,'+encodeURIComponent(mockGraph),'server.mjs'],{
     cwd:new URL('./',import.meta.url),
-    env:{...process.env,AUTH_MODE:'local',DEMO_TEST:'1',DEMO_PORT:String(port),TRANSLATION_APPROVED:'0',
+    env:{...process.env,AUTH_MODE:'local',DEMO_TEST:'1',DEMO_PORT:String(port),TRANSLATION_APPROVED:'1',
+      GOOGLE_CLOUD_PROJECT:'test-project',GOOGLE_TRANSLATION_ACCESS_TOKEN:'translation-test-token',
       IG_WEBHOOK_ACCOUNT_ID:'123456',IG_WEBHOOK_USERNAME:'webhook_test',
       IG_WEBHOOK_VERIFY_TOKEN:'example-test-token-1234567890',IG_WEBHOOK_APP_SECRET:'test-only-secret',
       IG_SEND_ACCESS_TOKEN:'test-send-token'},
@@ -142,6 +168,19 @@ test('本機身分：建立主帳戶、一次性邀請、子帳戶隔離與即�
   assert.deepEqual(await (await request(igPath+'/send',send,main)).json(),delivered);
   const afterSend=await (await request(igPath,undefined,main)).json();
   assert.equal(afterSend.messages.at(-1).text,send.text);
+  const waitForTranslation=async (messageId,translation)=>{
+    for(let attempt=0;attempt<20;attempt++){
+      const conversation=await (await request(igPath,undefined,main)).json();
+      if(conversation.messages.find(message=>message.id===messageId)?.translation===translation)return;
+      await new Promise(resolve=>setTimeout(resolve,25));
+    }
+    assert.fail('未儲存預期的譯文');
+  };
+  await waitForTranslation(inbox.messages[0].id,'zh-TW: '+event.message.text);
+  await waitForTranslation(delivered.messageId,'zh-TW: '+send.text);
+  assert.equal((await request('/api/settings',{language:'en'},main)).status,200);
+  assert.equal((await request(igPath+'/translate',{messageId:inbox.messages[0].id},main)).status,200);
+  await waitForTranslation(inbox.messages[0].id,'en: '+event.message.text);
   const rejected=await request(igPath+'/send',{text:'明確拒絕',version:afterSend.version,requestId:'explicit-denial'},main);
   assert.equal(rejected.status,409);
   const afterRejection=await (await request(igPath,undefined,main)).json();
@@ -180,13 +219,29 @@ test('本機身分：建立主帳戶、一次性邀請、子帳戶隔離與即�
   assert.equal(directory.members.find(person=>person.id===sub.id).name,'新子帳戶名稱');
   assert.equal(directory.members.find(person=>person.id===renamed.user.id).email,primary.email);
   assert.ok(directory.members.every(person=>!person.hash&&!person.salt));
-  const {account}=await (await request('/api/accounts',{platform:'Instagram',handle:'@verified_demo',alias:''},subToken)).json();
+  assert.equal((await request('/api/accounts',{platform:'Instagram',handle:'@verified_demo',alias:''},subToken)).status,403);
+  const assignment='/api/accounts/'+ig.id+'/assignment';
+  assert.equal((await request(assignment,{assignee:sub.id},main)).status,200);
+  const assigned=await (await request(igPath,undefined,subToken)).json();
+  assert.equal((await request(igPath+'/complete',{version:assigned.version},subToken)).status,200);
+  const archived=await (await request(igPath,undefined,subToken)).json();
+  assert.equal(archived.state,'done');
+  assert.equal((await request(igPath+'/reopen',{version:archived.version},subToken)).status,200);
+  const reopened=await (await request(igPath,undefined,subToken)).json();
+  assert.equal(reopened.state,'active');
+  assert.equal((await request(igPath+'/complete',{version:reopened.version},subToken)).status,200);
+  assert.equal((await deliver(signed)).status,200);
+  assert.equal((await (await request(igPath,undefined,subToken)).json()).state,'done');
+  const newPayload=payload.replaceAll('example-message','next-message');
+  const newSignature='sha256='+createHmac('sha256','test-only-secret').update(newPayload).digest('hex');
+  assert.equal((await fetch(webhook,{method:'POST',headers:{'x-hub-signature-256':newSignature},body:newPayload,signal})).status,200);
+  assert.equal((await (await request(igPath,undefined,subToken)).json()).state,'active');
   const disable='/api/members/'+sub.id+'/status';
   assert.equal((await request(disable,{disabled:true},main)).status,200);
   assert.equal((await request('/api/state',undefined,subToken)).status,401);
   assert.equal((await request('/api/login',member)).status,401);
-  assert.equal((await (await request('/api/state',undefined,main)).json()).accounts.find(item=>item.id===account.id).assignee,null);
-  assert.equal((await request('/api/accounts/'+account.id+'/assignment',{assignee:sub.id},main)).status,400);
+  assert.equal((await (await request('/api/state',undefined,main)).json()).accounts.find(item=>item.id===ig.id).assignee,null);
+  assert.equal((await request(assignment,{assignee:sub.id},main)).status,400);
   assert.equal((await request(disable,{disabled:false},main)).status,200);
   const again=await (await request('/api/login',member)).json();
   assert.notEqual(again.token,subToken);

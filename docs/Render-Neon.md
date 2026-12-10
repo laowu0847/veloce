@@ -30,3 +30,9 @@ node --env-file=.env.neon ops/neon-workspace.mjs import .local/workspace.json
 - 手動重新部署後重新登入，檢查成員及對話仍存在。測試期間使用展示帳號。
 - 免費 Render 在閒置後會休眠，第一次連線可能較慢。Neon 也有免費用量限制。API 或背景工作無法在主機休眠期間持續運行。
 
+## 啟用 Instagram 私訊翻譯
+
+1. 在 Google Cloud 專案啟用 Cloud Translation API，建立服務帳戶並授予 Cloud Translation API User 角色。下載該服務帳戶的 JSON 金鑰。[Google Cloud 翻譯權限](https://docs.cloud.google.com/translate/docs/access-control)
+2. 到 Render 的 `veloce-inbox → Environment`，新增 `GOOGLE_CLOUD_PROJECT`（Google Cloud 專案 ID）及 `GOOGLE_TRANSLATION_SERVICE_ACCOUNT_JSON`（完整 JSON 內容）。將 `TRANSLATION_APPROVED` 設為 `1` 後儲存並部署。JSON 只需儲存在 Render 的環境變數中。
+3. 在 Veloce 的「設定 → 訊息翻譯」選擇目標語言。新收到的 Instagram 文字私訊及已送出的文字回覆會自動翻譯。已存在的訊息可點訊息下方的「翻譯」。啟用後，待翻譯的訊息文字會送交 Google Cloud。
+

@@ -1,4 +1,4 @@
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHmac, sign, timingSafeEqual } from 'node:crypto';
 import { phrases, replyExamples } from './seed.mjs';
 
 const simplified = [
@@ -35,6 +35,35 @@ export const offlineTranslation = {
     return lines.join('\n');
   },
 };
+
+export function googleServiceAccountToken(credentials, transport = fetch) {
+  let cached, expires=0, pending;
+  const encode=value=>Buffer.from(JSON.stringify(value)).toString('base64url');
+  const endpoint='https://oauth2.googleapis.com/token';
+  async function refresh(){
+    const {client_email,private_key}=JSON.parse(credentials);
+    const now=Math.floor(Date.now()/1000);
+    const claims=encode({iss:client_email,scope:'https://www.googleapis.com/auth/cloud-translation',aud:endpoint,iat:now,exp:now+3600});
+    const unsigned=encode({alg:'RS256',typ:'JWT'})+'.'+claims;
+    const assertion=unsigned+'.'+sign('RSA-SHA256',Buffer.from(unsigned),private_key).toString('base64url');
+    const response=await transport(endpoint,{
+      method:'POST',
+      body:new URLSearchParams({grant_type:'urn:ietf:params:oauth:grant-type:jwt-bearer',assertion}),
+      signal:AbortSignal.timeout(10000),
+    });
+    if(!response.ok)throw new Error('無法取得翻譯服務權杖');
+    const {access_token,expires_in}=await response.json();
+    if(typeof access_token!=='string'||!Number.isFinite(expires_in))throw new Error('翻譯服務權杖格式錯誤');
+    cached=access_token;
+    expires=Date.now()+(expires_in-60)*1000;
+    return cached;
+  }
+  return async()=>{
+    if(Date.now()<expires)return cached;
+    pending??=refresh().finally(()=>{pending=null;});
+    return pending;
+  };
+}
 
 export function googleTranslation({ project, token, approved, transport = fetch }) {
   if (approved !== true || !/^[a-z0-9-]+$/.test(project) || typeof token !== 'function') {

@@ -3,16 +3,18 @@ import { readFileSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { connectors, googleTranslation, offlineTranslation } from './integrations.mjs';
+import { connectors, googleServiceAccountToken, googleTranslation, offlineTranslation } from './integrations.mjs';
 
-const translationProvider = process.env.TRANSLATION_APPROVED === '1'
+const liveTranslation = process.env.TRANSLATION_APPROVED === '1'
+  && !!process.env.GOOGLE_CLOUD_PROJECT
+  && !!(process.env.GOOGLE_TRANSLATION_SERVICE_ACCOUNT_JSON || process.env.GOOGLE_TRANSLATION_ACCESS_TOKEN);
+const translationProvider = liveTranslation
   ? googleTranslation({
     approved: true,
     project: process.env.GOOGLE_CLOUD_PROJECT,
-    token: async () => {
-      if (!process.env.GOOGLE_TRANSLATION_ACCESS_TOKEN) throw new Error('缺少翻譯服務存取權杖');
-      return process.env.GOOGLE_TRANSLATION_ACCESS_TOKEN;
-    },
+    token: process.env.GOOGLE_TRANSLATION_SERVICE_ACCOUNT_JSON
+      ? googleServiceAccountToken(process.env.GOOGLE_TRANSLATION_SERVICE_ACCOUNT_JSON)
+      : async () => process.env.GOOGLE_TRANSLATION_ACCESS_TOKEN,
   })
   : offlineTranslation;
 import { seed, staff as demoStaff, platforms, phrases } from './seed.mjs';
@@ -61,7 +63,7 @@ const watchers = new Set();
 const ttl = 8*60*60*1000;
 const privileged = user => user.role==='主帳戶';
 const findAccount = id => db.accounts.find(account=>account.id===id);
-const visible = account => !account.sampleOnly || db.large;
+const visible = account => localAuth ? account.mode!=='ready' : !account.sampleOnly || db.large;
 const authorized = (user,account) => account && visible(account) && (privileged(user) || account.assignee===user.id);
 const initialAssignments=['lin','chen','chen','wu','lin',null];
 for(const account of db.accounts){
@@ -148,10 +150,16 @@ function audit(user,c,action){
 }
 const translationJobs=new Set();
 const eligible=(m,lang)=>m.text && /\p{L}/u.test(m.text) && !/^https?:\/\/\S+$/i.test(m.text.trim()) && !(lang==='zh-Hant' && /\p{Script=Han}/u.test(m.text));
+function queueLiveTranslation(c,m){
+  if(!liveTranslation || !m.text || !/\p{L}/u.test(m.text) || /^https?:\/\/\S+$/i.test(m.text.trim()))return;
+  m.language=db.language;
+  m.translationState='pending';
+  setImmediate(()=>void translate(c,m));
+}
 async function translate(c,m,lang=m.language||db.language){
-  const key=[c.id,m.id,lang].join('/');
+  const key=[c.id,m.id].join('/');
   if(translationJobs.has(key) || !m.text || m.language===lang && m.translation) return;
-  if(!eligible(m,lang)) return;
+  if(accountFor(c).mode==='receive' ? !liveTranslation : !eligible(m,lang)) return;
   translationJobs.add(key);
   try {
     const ready=await withState(async()=>{
@@ -212,6 +220,7 @@ async function sendInstagram(user,c,account,{text},draftKey,requestKey){
     delete c.awaitingInstagramSend;
   }
   c.at=Math.max(c.at,m.at);
+  if(m.status==='accepted')queueLiveTranslation(c,m);
   db.drafts[draftKey]='';
   audit(user,c,'send');
   await commit([c.accountId]);
@@ -264,6 +273,7 @@ async function receiveInstagram(req,res,url){
       const media={image:'圖片',video:'影片',audio:'語音',file:'附件',share:'分享內容'};
       const message={id:randomUUID(),direction:'in',at,...(event.text?{text:event.text}:{type:Object.hasOwn(media,event.types[0])?media[event.types[0]]:'非文字訊息'})};
       c.messages.push(message);
+      queueLiveTranslation(c,message);
       c.at=Math.max(c.at,at);
       c.version++;
       if(c.state==='done')c.state=c.owner?'active':'new';
@@ -397,9 +407,10 @@ async function dispatch(req,res){
         const seen=db.read[user.id]?.[c.id]||0;
         return {...summary,unread:messages.slice(seen).filter(m=>m.direction==='in').length,last:messages.at(-1),blocked:block(c)};
       });
-      return json(res,{user:publicMember(user),staff:staff.map(person=>({...publicMember(person),disabled:!!person.disabled})),accounts,conversations,platforms,large:db.large,language:db.language});
+      return json(res,{user:publicMember(user),staff:staff.map(person=>({...publicMember(person),disabled:!!person.disabled})),accounts,conversations,platforms,large:db.large,language:db.language,liveTranslation});
     }
     if(path==='/api/accounts' && req.method==='POST'){
+      requireRule(!localAuth,403,'展示帳號僅供展示模式使用');
       const {platform,handle,alias}=await body(req);
       requireRule(Object.hasOwn(platforms,platform) && typeof handle==='string' && handle.trim() && handle.length<=80 && typeof alias==='string' && alias.length<=80,400,'請輸入有效的社群帳號');
       requireRule(!db.accounts.some(a=>a.platform===platform && a.handle.replace(/^@/,'').toLowerCase()===handle.trim().replace(/^@/,'').toLowerCase()),409,'此社群帳號已加入工作區');
@@ -490,10 +501,16 @@ async function dispatch(req,res){
       await persist();
       return json(res,{});
     }
-    if(action==='retry'){
+    if(action==='retry'||action==='translate'){
       const m=c.messages.find(item=>item.id===data.messageId);
-      requireRule(m?.translationState==='failed',409,'這則訊息目前無法重試');
-      void translate(c,m);
+      if(action==='retry'){
+        requireRule(m?.translationState==='failed',409,'這則訊息目前無法重試');
+        void translate(c,m);
+      }else{
+        requireRule(account.mode==='receive'&&liveTranslation,409,'工作區尚未啟用實際訊息翻譯');
+        requireRule(m?.text&&/\p{L}/u.test(m.text)&&!/^https?:\/\/\S+$/i.test(m.text.trim()),400,'這則訊息沒有可翻譯的文字');
+        void translate(c,m,db.language);
+      }
       return json(res,{});
     }
     if(action==='simulate'){

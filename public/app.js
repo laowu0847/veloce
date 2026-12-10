@@ -26,8 +26,8 @@ const icon=(name,size=18)=>`<svg width="${size}" height="${size}" viewBox="0 0 2
 const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const userText=value=>esc(value).replace(/[^\x00-\x7F]/gu,c=>'&#'+c.codePointAt(0)+';');
 const avatar=(name,color,size='')=>`<span class="avatar ${esc(color)} ${size}" aria-hidden="true">${esc(name.includes(' ')?name.split(' ').map(word=>word[0]).join('').slice(0,2):name.slice(-2))}</span>`;
-const states={new:'未指派',active:'處理中',done:'已完成'};
-const filters=['全部','未讀','我的','未指派'];
+const states={new:'未指派',active:'處理中',done:'已歸檔'};
+const filters=['全部','未讀','我的','未指派','已歸檔'];
 const employees=[['hsu','許庭瑜','主帳戶'],['lin','林予安','子帳戶'],['chen','陳柏宇','子帳戶'],['wu','吳佳穎','子帳戶']];
 const dateFormat={format:at=>new Intl.DateTimeFormat(appearance().language,{month:'long',day:'numeric',weekday:'long'}).format(at)};
 const timeFormat=new Intl.DateTimeFormat('en-GB',{hour:'2-digit',minute:'2-digit',hour12:false});
@@ -112,6 +112,7 @@ async function listen(signal){
     await new Promise(resolve=>setTimeout(resolve,1200));
   }
 }
+const inArchiveView=c=>(c.state==='done')===(filter==='已歸檔');
 async function refresh(initial=false){
   const generation=++refreshId;
   try{
@@ -120,8 +121,9 @@ async function refresh(initial=false){
     data=next;
     if(authConfig.mode==='local'&&location.pathname!=='/dashboard')window.history.replaceState({},'', '/dashboard');
     if(accountFilter&&!getAccount(accountFilter)) accountFilter='';
-    if(!selection || !data.conversations.some(c=>c.id===selection)){
-      selection=data.conversations[0]?.id;
+    if(!selection || !data.conversations.some(c=>c.id===selection && inArchiveView(c))){
+      selection=visibleRows()[0]?.id;
+      menu='';
       detail=null;
       history=[]; messageLimit=3; lastMessageCount=0;
       composerVersion=undefined;
@@ -171,8 +173,8 @@ function visibleRows(){
   const needle=query.trim().toLocaleLowerCase();
   return data.conversations.filter(c=>{
     const a=getAccount(c.accountId);
-    return a && (!accountFilter||accountFilter===a.id) && (!statusFilter||c.state===statusFilter)
-      && (filter==='全部'||filter==='未讀'&&c.unread||filter==='我的'&&c.owner===data.user.id||filter==='未指派'&&!c.owner)
+    return a && inArchiveView(c) && (!accountFilter||accountFilter===a.id) && (!statusFilter||c.state===statusFilter)
+      && (filter==='全部'||filter==='已歸檔'||filter==='未讀'&&c.unread||filter==='我的'&&c.owner===data.user.id||filter==='未指派'&&!c.owner)
       && (!needle||messageMatches.has(c.id)||[c.name,c.last?.text,c.last?.translation,a.handle,a.alias].some(value=>value?.toLocaleLowerCase().includes(needle)));
   });
 }
@@ -183,7 +185,7 @@ function rows(){
     return `<button class="row ${c.id===selection?'active':''}" data-act="open" data-value="${c.id}" ${c.id===selection?'aria-current="true"':''}>
       ${avatar(c.name,c.color)}<span class="row-body"><span class="row-top"><strong title="${userText(c.name)}">${userText(c.name)}</strong><time>${clock(c.at)}</time></span>
       <span class="row-preview"><span>${c.last?.text?userText(c.last.text):esc(c.last?.type||'尚無訊息')}</span>${c.unread?`<b class="unread">${c.unread}</b>`:''}</span>
-      <span class="row-account">${tag(a)}<span title="${userText(a.handle)}">${userText(a.handle)}</span>${c.state==='done'?'<small class="row-done">已完成</small>':''}</span></span>
+      <span class="row-account">${tag(a)}<span title="${userText(a.handle)}">${userText(a.handle)}</span>${c.state==='done'?'<small class="row-done">已歸檔</small>':''}</span></span>
     </button>`;
   }).join(''):'<div class="empty small-empty">沒有符合條件的對話</div>';
 }
@@ -204,6 +206,7 @@ function message(m,c,a){
     <div class="message-content"><div class="bubble">
       ${m.type?`<div class="media-label">${tr(m.type)}</div><a href="${data.platforms[a.platform].url}" target="_blank" rel="noopener">在官方收件匣查看 ${icon('external',13)}</a>`:`<div class="message-text">${userText(m.text)}</div>`}
       ${m.translation?`<div class="translation"><button data-act="translation" data-value="${esc(c.id+'/'+m.id)}" aria-expanded="${!hidden}">${icon('world',14)} 譯文 ${icon(hidden?'right':'down',12)}</button>${hidden?'':`<div>${userText(m.translation)}</div>`}</div>`:m.translationState==='pending'?'<div class="translation">翻譯處理中…</div>':m.translationState==='failed'?`<div class="translation">翻譯失敗 <button data-act="retry" data-value="${esc(m.id)}">重試</button></div>`:''}
+      ${a.mode==='receive' && m.text && /\p{L}/u.test(m.text) && !/^https?:\/\/\S+$/i.test(m.text.trim()) && !m.translation && (!m.translationState || m.translationState==='ready'&&m.language!==data.language) ? `<div class="translation">${data.liveTranslation?`<button data-act="translate" data-value="${esc(m.id)}">${icon('world',14)} 翻譯</button>`:'翻譯服務未啟用'}</div>`:''}
     </div><div class="message-meta">${outgoing?`${esc(person?.name||'員工')} · `:''}${clock(m.at)}${outgoing?` <span>${icon(m.status==='unknown'?'info':'check',13)} ${m.status==='accepted'?'已送出':m.status==='unknown'?'結果待確認':'模擬送出'}</span>`:''}</div></div></div>`;
 }
 function chat(){
@@ -212,7 +215,7 @@ function chat(){
   const owner=getStaff(c.owner);
   const draft=draftValues.get(composerKey(c.id))??c.draft;
   const changed=(composerVersion!==c.version)&&(draft.length>0);
-  const reason=c.blocked?tr(c.blocked):(offline?'連線中斷，草稿會保留在此視窗':c.state==='done'?'對話已完成，請重新開啟後回覆':!owner?'請先分配承接人':c.owner!==data.user.id?tr('目前由 {name} 處理',{name:owner.name}):'');
+  const reason=c.blocked?tr(c.blocked):(offline?'連線中斷，草稿會保留在此視窗':c.state==='done'?'對話已歸檔，請移回收件匣後回覆':!owner?'請先分配承接人':c.owner!==data.user.id?tr('目前由 {name} 處理',{name:owner.name}):'');
   const all=[...history.filter(m=>!c.messages.some(item=>item.id===m.id)),...c.messages];
   const displayed=all;
   const before=Math.max(0,c.before-history.length);
@@ -232,10 +235,10 @@ function chat(){
     <textarea id="draft" aria-label="回覆訊息" maxlength="4000" placeholder="${esc(reason||tr('輸入回覆…'))}" ${!canReply()&&!offline&&!draft?'disabled':''}>${userText(draft)}</textarea>
     <div class="composer-footer"><span>${esc(reason||'Enter 送出 · Shift + Enter 換行')}</span><button class="send" id="send" data-act="send" ${!canReply()||!draft.trim()||changed||sending?'disabled':''}>${icon('send',16)} 送出回覆</button></div></div>
   </footer>
-  ${showDetails?`<aside class="drawer"><div><h2>對話資料</h2><button class="icon-btn" data-act="details" aria-label="關閉對話資料">${icon('close')}</button></div><dl><dt>聯絡人</dt><dd>${userText(c.name)}</dd><dt>接收帳號</dt><dd>${a.platform} · ${userText(a.handle)}</dd><dt>負責人</dt><dd>${owner?userText(owner.name):'未指派'}</dd></dl><h3>操作紀錄</h3>${c.history.length?c.history.slice().reverse().map(item=>`<p>${clock(item.at)} · ${userText(getStaff(item.by)?.name)} · ${{send:'送出回覆',claim:'認領',assign:'轉交','account-assignment':'重新分配社群帳號',complete:'完成',reopen:'重開'}[item.action]}</p>`).join(''):'<p>尚無操作紀錄</p>'}</aside>`:''}</section>`;
+  ${showDetails?`<aside class="drawer"><div><h2>對話資料</h2><button class="icon-btn" data-act="details" aria-label="關閉對話資料">${icon('close')}</button></div><dl><dt>聯絡人</dt><dd>${userText(c.name)}</dd><dt>接收帳號</dt><dd>${a.platform} · ${userText(a.handle)}</dd><dt>負責人</dt><dd>${owner?userText(owner.name):'未指派'}</dd></dl><h3>操作紀錄</h3>${c.history.length?c.history.slice().reverse().map(item=>`<p>${clock(item.at)} · ${userText(getStaff(item.by)?.name)} · ${{send:'送出回覆',claim:'認領',assign:'轉交','account-assignment':'重新分配社群帳號',complete:'歸檔',reopen:'移回收件匣'}[item.action]}</p>`).join(''):'<p>尚無操作紀錄</p>'}</aside>`:''}</section>`;
 }
 function accountsPage(){
-  return `<main class="secondary"><div class="accounts-heading"><div><h1>社群帳號</h1><p>${privileged()?'分配社群帳號給子帳戶，讓承接人直接處理該帳號的對話。':'查看你承接的社群帳號，也可加入自己的展示帳號。'}</p></div><button class="send" data-act="menu" data-value="add-account">加入展示帳號</button></div>
+  return `<main class="secondary"><div class="accounts-heading"><div><h1>社群帳號</h1><p>${privileged()?'分配社群帳號給子帳戶，讓承接人直接處理該帳號的對話。':'查看你承接的社群帳號。'}</p></div>${authConfig.mode==='demo'?'<button class="send" data-act="menu" data-value="add-account">加入展示帳號</button>':''}</div>
     ${notice?`<div class="notice account-notice" role="status">${esc(notice)}</div>`:''}
     <label class="search account-page-search">${icon('search')}<input id="account-page-query" type="search" aria-label="搜尋平台、帳號或別名" placeholder="搜尋平台、帳號或別名" value="${userText(accountQuery)}"></label><div id="account-table">${accountTable()}</div></main>`;
 }
@@ -289,7 +292,7 @@ function settingsPage(){
   ${appearancePanel()}
   ${authConfig.mode==='local'&&privileged()?membershipPanel():''}
   ${authConfig.mode==='demo'?`<section><h2>展示情境</h2><p>切換後，所有展示員工都會看到更新。</p><label>帳號數量 <select id="large" ${privileged()?'':'disabled'}><option value="false">少量帳號</option><option value="true" ${data.large?'selected':''}>50 個帳號</option></select></label></section>`:''}
-  <section><h2>訊息翻譯</h2><p>展示模式可翻譯內建示例。此設定套用於後續收訊與回覆。</p><label>目標語言 <select id="language" ${privileged()?'':'disabled'}>${languageOptions(data.language)}</select></label>${privileged()?'':'<p>由主帳戶調整。</p>'}</section>
+  <section><h2>訊息翻譯</h2><p>${authConfig.mode==='demo'?'展示模式可翻譯內建示例。此設定套用於後續收訊與回覆。':data.liveTranslation?'新收到的訊息與已送出的回覆會自動翻譯。舊訊息可在對話中手動翻譯。':'工作區尚未啟用實際訊息翻譯'}</p><label>目標語言 <select id="language" ${privileged()?'':'disabled'}>${languageOptions(data.language)}</select></label>${privileged()?'':'<p>由主帳戶調整。</p>'}</section>
   <section><h2>${authConfig.mode==='local'?'目前帳戶':'展示員工'}</h2><p>${tr('目前以 {name}（{role}）操作。',{name:userText(data.user.name),role:tr(data.user.role)})}</p>${authConfig.mode==='local'?profileForm():'<button class="outline" data-act="menu" data-value="profile">切換展示員工</button>'}</section>
   </div></main>`;
 }
@@ -306,8 +309,8 @@ function menuHtml(){
   if(menu==='profile'&&authConfig.mode==='local')content='<h3>'+userText(data.user.name)+'</h3>'+option('logout','','登出');
   if(menu==='profile'&&authConfig.mode==='demo')content='<h3>展示員工</h3>'+employees.map(([id,name,role])=>option('switch',id,userText(name)+'　<small>'+tr(role)+'</small>',data.user.id===id)).join('')+option('logout','','結束展示工作階段');
   if(menu==='accounts')content=`<label class="search">${icon('search',16)}<input id="account-query" type="search" placeholder="搜尋平台、名稱或別名" value="${userText(accountQuery)}"></label><div id="account-options">${accountOptions()}</div>`;
-  if(menu==='filters') content='<h3>團隊處理狀態</h3>'+[['','所有狀態'],...Object.entries(states)].map(([id,label])=>option('status',id,label,statusFilter===id)).join('');
-  if(menu==='actions') content='<h3>對話操作</h3><a class="menu-option" download href="'+endpoint(detail.id,'export')+'">匯出文字檔</a>'+option('details','','查看對話資料')+(detail&&(privileged()||detail.owner===data.user.id)?option(detail.state==='done'?'reopen':'complete','',detail.state==='done'?'重新開啟對話':'標為已完成'):'');
+  if(menu==='filters') content='<h3>團隊處理狀態</h3>'+[['','所有狀態'],...Object.entries(states).filter(([id])=>id!=='done')].map(([id,label])=>option('status',id,label,statusFilter===id)).join('');
+  if(menu==='actions') content='<h3>對話操作</h3><a class="menu-option" download href="'+endpoint(detail.id,'export')+'">匯出文字檔</a>'+option('details','','查看對話資料')+(detail&&(privileged()||detail.owner===data.user.id)?option(detail.state==='done'?'reopen':'complete','',detail.state==='done'?'移回收件匣':'歸檔對話'):'');
   if(menu==='simulate') content='<h3>接收展示訊息</h3>'+[['1','英文來訊'],['3','法文來訊'],['6','西文來訊'],['video','影片來訊']].map(([id,label])=>option('simulate',id,label)).join('');
   return `<div class="menu-shade" data-act="dismiss-menu"></div><section class="popover pop-${menu}" id="popover" aria-label="選單">${content}</section>`;
 }
@@ -525,7 +528,11 @@ root.addEventListener('click',async e=>{
     if(act==='account-assignment'){accountQuery=getAccount(detail.accountId).handle;page='accounts';}
     if(act==='nav'){page=value;accountQuery='';notice='';if(value==='inbox')scheduleRead();if(value==='settings'&&authConfig.mode==='local'&&privileged()){await refresh();return;}}
     if(act==='open'){await open(value);return;}
-    if(act==='filter')filter=value;
+    if(act==='filter'){
+      const switchFolder=(filter==='已歸檔')!==(value==='已歸檔');
+      filter=value;
+      if(switchFolder){statusFilter='';mobileChat=false;await refresh();return;}
+    }
     if(act==='status')statusFilter=value;
     if(act==='account')accountFilter=value;
     if(act==='back')mobileChat=false;
@@ -552,13 +559,14 @@ root.addEventListener('click',async e=>{
       }
       return;
     }
-    if(['complete','reopen','retry','simulate'].includes(act)){
+    if(['complete','reopen','retry','translate','simulate'].includes(act)){
       const c=detail;
       if(!c)return;
       const payload={version:c.version};
-      if(act==='retry')payload.messageId=value;
+      if(act==='retry'||act==='translate')payload.messageId=value;
       if(act==='simulate'){payload.eventId=crypto.randomUUID();payload.phrase=value;if(value==='video')payload.type='video';}
       await api(endpoint(c.id,act),payload);
+      if(act==='complete'||act==='reopen')mobileChat=false;
       if(!draftValues.get(composerKey(c.id))&&!c.draft)composerVersion=undefined;
       notice='';
       await refresh();return;

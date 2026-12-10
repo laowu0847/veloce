@@ -267,3 +267,5 @@
 #profile-form button{justify-content:center}
 #profile-form p{grid-column:1/-1;margin:0}
 
+
+.tabs{flex-wrap:wrap}
