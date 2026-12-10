@@ -41,6 +41,7 @@ const getStaff=id=>data?.staff.find(s=>s.id===id);
 const privileged=()=>data.user.role==='主帳戶';
 let token=sessionStorage.getItem('inbox-session');
 let authConfig={mode:'demo',needsSetup:false}, authView='login', authError='', inviteResult=null, managedMembers=[];
+let profileDraft=null, profileStatus='', profileSaving=false;
 const composerKey=id=>data.user.id+'/'+id;
 const tag=account=>`<span class="platform ${data.platforms[account.platform].icon}" title="${account.platform}">${icon(data.platforms[account.platform].icon,13)}</span>`;
 const canReply=()=>detail && detail.owner===data.user.id && detail.state==='active' && !detail.blocked && !offline;
@@ -277,13 +278,18 @@ function membershipPanel(){
   <div class="member-list">${managedMembers.map(member=>`<article><div><strong>${userText(member.name)}</strong><small>${userText(member.email)}</small></div><span class="status">${member.disabled?'已停用':member.role}</span>
     ${member.role==='子帳戶'?`<button class="outline" data-act="member-status" data-value="${member.id}" data-disable="${!member.disabled}">${member.disabled?'重新啟用':'停用子帳戶'}</button>`:''}</article>`).join('')}</div></section>`;
 }
+function profileForm(){
+  return `<form id="profile-form"><label for="profile-name">顯示名稱<input id="profile-name" name="name" autocomplete="name" required maxlength="64" value="${userText(profileDraft??data.user.name)}"></label>
+    <button class="send" type="submit" ${profileSaving?'disabled':''}>儲存名稱</button>
+    <p role="status" aria-live="polite" ${profileStatus?'':'hidden'}>${esc(profileStatus)}</p></form>`;
+}
 function settingsPage(){
   return `<main class="secondary"><h1>設定</h1><p>管理展示環境與員工權限。</p><div class="settings-grid">
   ${appearancePanel()}
   ${authConfig.mode==='local'&&privileged()?membershipPanel():''}
   ${authConfig.mode==='demo'?`<section><h2>展示情境</h2><p>切換後，所有展示員工都會看到更新。</p><label>帳號數量 <select id="large" ${privileged()?'':'disabled'}><option value="false">少量帳號</option><option value="true" ${data.large?'selected':''}>50 個帳號</option></select></label></section>`:''}
   <section><h2>訊息翻譯</h2><p>展示模式可翻譯內建示例。此設定套用於後續收訊與回覆。</p><label>目標語言 <select id="language" ${privileged()?'':'disabled'}>${languageOptions(data.language)}</select></label>${privileged()?'':'<p>由主帳戶調整。</p>'}</section>
-  <section><h2>${authConfig.mode==='local'?'目前帳戶':'展示員工'}</h2><p>${tr('目前以 {name}（{role}）操作。',{name:userText(data.user.name),role:tr(data.user.role)})}</p><button class="outline" data-act="menu" data-value="profile">${authConfig.mode==='local'?'帳戶選單':'切換展示員工'}</button></section>
+  <section><h2>${authConfig.mode==='local'?'目前帳戶':'展示員工'}</h2><p>${tr('目前以 {name}（{role}）操作。',{name:userText(data.user.name),role:tr(data.user.role)})}</p>${authConfig.mode==='local'?profileForm():'<button class="outline" data-act="menu" data-value="profile">切換展示員工</button>'}</section>
   </div></main>`;
 }
 function menuHtml(){
@@ -363,6 +369,7 @@ root.addEventListener('keydown',e=>{
 });
 root.addEventListener('input',e=>{
   const el=e.target;
+  if(el.id==='profile-name')profileDraft=el.value;
   if(el.id==='draft')updateDraft(el);
   if(el.id==='query'){
     query=el.value;
@@ -406,6 +413,22 @@ root.addEventListener('submit',async e=>{
       if(status){status.hidden=false;status.textContent=authError;}
       button.disabled=false;
     }
+    return;
+  }
+  if(e.target.id==='profile-form'){
+    e.preventDefault();
+    if(profileSaving)return;
+    const name=new FormData(e.target).get('name');
+    profileSaving=true;
+    profileStatus='';
+    try{
+      const result=await api('/api/profile',{name});
+      data.user=result.user;
+      if(profileDraft===name || profileDraft===null)profileDraft=null;
+      profileStatus=tr('顯示名稱已儲存');
+    }catch(error){profileStatus=error.message;}
+    finally{profileSaving=false;}
+    await refresh();
     return;
   }
   if(e.target.id==='invite-form'){
@@ -493,7 +516,7 @@ root.addEventListener('click',async e=>{
   try{
     if(act==='login'||act==='switch'||act==='logout'){
       if(data&&selection)await flushDraft(composerKey(selection),selection).catch(()=>{});
-      if(act==='logout'){await api('/api/logout',{});events?.abort();token=null;sessionStorage.removeItem('inbox-session');data=null;inviteResult=null;managedMembers=[];authView='login';page='inbox';if(authConfig.mode==='local')window.history.replaceState({},'', '/login');loginScreen();return;}
+      if(act==='logout'){await api('/api/logout',{});events?.abort();token=null;sessionStorage.removeItem('inbox-session');data=null;inviteResult=null;managedMembers=[];profileDraft=null;profileStatus='';authView='login';page='inbox';if(authConfig.mode==='local')window.history.replaceState({},'', '/login');loginScreen();return;}
       selection=null;detail=null;history=[]; messageLimit=3; lastMessageCount=0;composerVersion=undefined;page='inbox';filter='全部';query='';accountFilter='';statusFilter='';mobileChat=false;notice='';
       await connect(value);return;
     }

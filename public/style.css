@@ -261,3 +261,9 @@
   [data-layout="pulse"] .bubble{padding:8px 10px}
 }
 
+#profile-form{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 10px;align-items:end;margin-top:12px}
+#profile-form label{display:grid;gap:6px;font-size:13px;font-weight:650}
+#profile-form input{min-width:0;width:100%;padding:7px 9px;border:1px solid var(--accent-line);border-radius:8px;background:var(--canvas);color:inherit}
+#profile-form button{justify-content:center}
+#profile-form p{grid-column:1/-1;margin:0}
+

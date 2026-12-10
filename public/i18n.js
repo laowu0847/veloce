@@ -1,4 +1,7 @@
 const messages = {
+  "儲存名稱": ["保存名称", "Save name"],
+  "顯示名稱已儲存": ["显示名称已保存", "Display name saved"],
+  "顯示名稱須為 1 至 64 個字元": ["显示名称须为 1 至 64 个字符", "Display name must be 1 to 64 characters"],
   "脈衝": ["脉冲", "Pulse"],
   "電光紫": ["电光紫", "Electric violet"],
   "本機工作區": ["本地工作区","Local workspace"],

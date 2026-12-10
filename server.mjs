@@ -224,6 +224,16 @@ async function dispatch(req,res){
       for(const watcher of watchers) if(watcher.token===token) watcher.res.end();
       return json(res,{});
     }
+    if(localAuth && path==='/api/profile' && req.method==='POST'){
+      const {name:input}=await body(req);
+      const name=typeof input==='string'?input.trim():'';
+      requireRule(name && name.length<=64 && !/[\u0000-\u001f\u007f]/.test(name),400,'顯示名稱須為 1 至 64 個字元');
+      if(name!==user.name){
+        user.name=name;
+        await commit();
+      }
+      return json(res,{user:publicMember(user)});
+    }
     if(localAuth && path==='/api/members' && req.method==='GET'){
       requireRule(privileged(user),403,'只有主帳戶可以管理子帳戶');
       return json(res,{members:staff.map(member=>publicMember(member,true))});
