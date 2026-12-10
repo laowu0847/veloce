@@ -65,10 +65,10 @@ function verifyMeta(raw, signature, secret) {
 }
 
 function metaEvents(payload, object) {
-  if (payload.object !== object || !Array.isArray(payload.entry)) return [];
-  return payload.entry.flatMap(entry => (entry.messaging ?? []).flatMap(event => {
-    const m = event.message;
-    if (!m?.mid || !event.sender?.id || !event.recipient?.id) return [];
+  if (payload?.object !== object || !Array.isArray(payload.entry)) return [];
+  return payload.entry.flatMap(entry => (Array.isArray(entry?.messaging)?entry.messaging:[]).flatMap(event => {
+    const m = event?.message;
+    if (typeof m?.mid!=='string' || typeof event.sender?.id!=='string' || typeof event.recipient?.id!=='string') return [];
     return [{
       id: m.mid,
       account: entry.id,
@@ -76,7 +76,7 @@ function metaEvents(payload, object) {
       direction: m.is_echo ? 'echo' : 'in',
       time: event.timestamp ?? entry.time,
       text: typeof m.text === 'string' ? m.text : undefined,
-      types: (m.attachments ?? []).map(item => item.type || 'unknown'),
+      types: (Array.isArray(m.attachments)?m.attachments:[]).map(item => item?.type || 'unknown'),
     }];
   }));
 }
@@ -108,7 +108,30 @@ export const connectors = {
   Instagram: meta({object:'instagram',base:'https://graph.instagram.com'}),
   Facebook: meta({object:'page',base:'https://graph.facebook.com',payload:{messaging_type:'RESPONSE'}}),
   TikTok: {
-    async sendText() { return {state:'blocked',reason:'等待 TikTok Business Messaging 實際應用權限與契約驗證'}; },
+    async sendText({businessId,conversationId,token,text,approved=false},transport=fetch){
+      if(!approved)return {state:'blocked',reason:'需要 TikTok Business Messaging 授權'};
+      if(![businessId,conversationId,token].every(value=>typeof value==='string'&&value.trim()) ||
+        typeof text!=='string' || !text.trim() || [...text].length>6000)
+        throw new Error('TikTok 發送參數無效');
+      try{
+        const response=await transport('https://business-api.tiktok.com/open_api/v1.3/business/message/send/',{
+          method:'POST',
+          headers:{'Access-Token':token,'Content-Type':'application/json'},
+          body:JSON.stringify({
+            business_id:businessId,recipient_type:'CONVERSATION',recipient:conversationId,
+            message_type:'TEXT',text:{body:text},
+          }),
+          signal:AbortSignal.timeout(10000),
+        });
+        if(response.status>=500)return {state:'unknown'};
+        if(!response.ok)return {state:'failed',code:response.status};
+        const result=await response.json();
+        if(typeof result.code!=='number')return {state:'unknown'};
+        if(result.code!==0)return {state:'failed',code:result.code};
+        const id=result.data?.message?.message_id;
+        return typeof id==='string'&&id?{state:'accepted',id}:{state:'unknown'};
+      }catch{return {state:'unknown'};}
+    },
   },
 };
 

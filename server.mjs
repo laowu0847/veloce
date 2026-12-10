@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { googleTranslation, offlineTranslation } from './integrations.mjs';
+import { connectors, googleTranslation, offlineTranslation } from './integrations.mjs';
 
 const translationProvider = process.env.TRANSLATION_APPROVED === '1'
   ? googleTranslation({
@@ -109,7 +109,7 @@ async function commit(ids,previousAssignee){await persist();notify(ids,previousA
 function requireRule(ok,status,message){if(!ok)throw Object.assign(new Error(message),{status});}
 const accountFor = c => findAccount(c.accountId);
 const keyFor = (user,c) => [user.id,c.accountId,c.id].join('/');
-const block = c => accountFor(c).mode==='expired'?'帳號授權已失效':c.blocked;
+const block = c => accountFor(c).mode==='receive'?'Instagram 目前僅接收訊息，請在官方收件匣回覆':accountFor(c).mode==='expired'?'帳號授權已失效':c.blocked;
 const conversationFor = (user,id) => {
   const c=db.conversations.find(item=>item.id===id);
   requireRule(c && authorized(user,accountFor(c)),404,'找不到對話');
@@ -167,6 +167,71 @@ async function translate(c,m,lang=m.language||db.language){
 const assets={'/':['index.html','text/html'],'/i18n.js':['i18n.js','text/javascript'],'/app.js':['app.js','text/javascript'],'/style.css':['style.css','text/css']};
 const websiteAssets={'/':['site.html','text/html'],'/site.css':['site.css','text/css'],'/register':['index.html','text/html'],'/login':['index.html','text/html'],'/invite':['index.html','text/html'],'/dashboard':['index.html','text/html']};
 
+const instagramWebhookPath='/webhooks/instagram';
+const igAccount=process.env.IG_WEBHOOK_ACCOUNT_ID;
+const igUsername=process.env.IG_WEBHOOK_USERNAME;
+const igVerify=process.env.IG_WEBHOOK_VERIFY_TOKEN;
+const igSecret=process.env.IG_WEBHOOK_APP_SECRET;
+const igEnabled=localAuth&&/^\d{1,32}$/.test(igAccount||'')&&/^@?[a-z0-9._]{1,30}$/i.test(igUsername||'')&&igVerify?.length>=24&&!!igSecret;
+const nextId=items=>String(items.reduce((max,item)=>Math.max(max,Number(item.id)),0)+1);
+
+async function receiveInstagram(req,res,url){
+  requireRule(igEnabled,503,'Instagram Webhook 尚未啟用');
+  if(req.method==='GET'){
+    const token=url.searchParams.get('hub.verify_token');
+    const challenge=url.searchParams.get('hub.challenge');
+    requireRule(url.searchParams.get('hub.mode')==='subscribe'&&/^\d{1,64}$/.test(challenge||'')&&timingSafeEqual(setupDigest(token),setupDigest(igVerify)),403,'Webhook 驗證失敗');
+    res.writeHead(200,{'Content-Type':'text/plain; charset=utf-8','Cache-Control':'no-store'});
+    return res.end(challenge);
+  }
+  requireRule(req.method==='POST',405,'不支援此操作');
+  const chunks=[];
+  let size=0;
+  for await(const chunk of req){
+    size+=chunk.length;
+    requireRule(size<=1024*1024,413,'內容過長');
+    chunks.push(chunk);
+  }
+  const raw=Buffer.concat(chunks);
+  requireRule(connectors.Instagram.verify(raw,req.headers['x-hub-signature-256'],igSecret),403,'Webhook 簽章無效');
+  let payload;
+  try{payload=JSON.parse(raw.toString('utf8'));}
+  catch{requireRule(false,400,'無法讀取資料');}
+  const events=connectors.Instagram.parse(payload).filter(event=>event.account===igAccount&&event.direction==='in'&&event.participant!==igAccount);
+  if(!events.length)return json(res,{ok:true});
+  return withState(async()=>{
+    requireRule(!storageFault,503,'工作區資料庫暫時無法儲存');
+    const primary=staff.find(person=>privileged(person)&&!person.disabled);
+    requireRule(primary,503,'請先建立主帳戶');
+    let account=db.accounts.find(item=>item.platform==='Instagram'&&item.providerId===igAccount);
+    if(!account){
+      account={id:nextId(db.accounts),platform:'Instagram',providerId:igAccount,handle:'@'+igUsername.replace(/^@/,''),alias:'',mode:'receive',assignee:primary.id,sampleOnly:false};
+      db.accounts.push(account);
+    }
+    let changed=false;
+    for(const event of events){
+      const key='instagram/'+igAccount+'/'+event.id;
+      if(db.events[key])continue;
+      const at=Number.isFinite(event.time)&&event.time>0&&event.time<=Date.now()+60000?event.time:Date.now();
+      let c=db.conversations.find(item=>item.accountId===account.id&&item.providerParticipant===event.participant);
+      if(!c){
+        c={id:nextId(db.conversations),accountId:account.id,providerParticipant:event.participant,name:'Instagram '+event.participant,owner:account.assignee,state:account.assignee?'active':'new',version:0,at,messages:[]};
+        db.conversations.push(c);
+      }
+      const media={image:'圖片',video:'影片',audio:'語音',file:'附件',share:'分享內容'};
+      const message={id:randomUUID(),direction:'in',at,...(event.text?{text:event.text}:{type:Object.hasOwn(media,event.types[0])?media[event.types[0]]:'非文字訊息'})};
+      c.messages.push(message);
+      c.at=Math.max(c.at,at);
+      c.version++;
+      if(c.state==='done')c.state=c.owner?'active':'new';
+      db.events[key]=message.id;
+      changed=true;
+    }
+    if(changed)await commit([account.id]);
+    return json(res,{ok:true});
+  });
+}
+
 async function dispatch(req,res){
   res.setHeader('X-Content-Type-Options','nosniff');
   res.setHeader('Referrer-Policy','no-referrer');
@@ -176,6 +241,7 @@ async function dispatch(req,res){
     const path=url.pathname;
     if(path==='/healthz' && req.method==='GET')return json(res,{status:storageFault?'unavailable':'ok'},storageFault?503:200);
     if(siteOrigin)requireRule(req.headers.host===siteOrigin.host,421,'網站來源不符');
+    if(path===instagramWebhookPath)return await receiveInstagram(req,res,url);
     if(path.startsWith('/api/'))requireRule(!storageFault,503,'工作區資料庫暫時無法儲存');
     const asset=(localAuth?Object.getOwnPropertyDescriptor(websiteAssets,path)?.value:null) || Object.getOwnPropertyDescriptor(assets,path)?.value;
     if(asset && req.method==='GET'){

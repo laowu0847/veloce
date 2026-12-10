@@ -8,6 +8,23 @@ import { connectors, googleTranslation } from './integrations.mjs';
 
 import { openNeonWorkspace, newWorkspace } from './workspace-store.mjs';
 
+test('TikTok 私訊契約：需授權、原文傳送、明確拒絕與未知結果',async()=>{
+  const args={businessId:'ig-independent-business',conversationId:'example-conversation',token:'test-token',text:'  保留原文  '};
+  assert.equal((await connectors.TikTok.sendText(args,()=>assert.fail('未授權時不可發出請求'))).state,'blocked');
+  const input={...args,approved:true};
+  const accepted=await connectors.TikTok.sendText(input,async(url,options)=>{
+    assert.match(url,/\/v1\.3\/business\/message\/send\/$/);
+    assert.equal(options.headers['Access-Token'],args.token);
+    assert.deepEqual(JSON.parse(options.body),{
+      business_id:args.businessId,recipient_type:'CONVERSATION',recipient:args.conversationId,message_type:'TEXT',text:{body:args.text},
+    });
+    return Response.json({code:0,data:{message:{message_id:'test-message'}}});
+  });
+  assert.deepEqual(accepted,{state:'accepted',id:'test-message'});
+  assert.deepEqual(await connectors.TikTok.sendText(input,async()=>Response.json({code:123})),{state:'failed',code:123});
+  assert.deepEqual(await connectors.TikTok.sendText(input,async()=>{throw new Error('timeout');}),{state:'unknown'});
+});
+
 test('Neon 儲存：重啟保留資料、比較版本、防止匯入覆蓋',async()=>{
   let row;
   const fake={async query(statement,params){
@@ -53,7 +70,9 @@ test('本機身分：建立主帳戶、一次性邀請、子帳戶隔離與即�
   rmSync(store,{force:true});
   const child=spawn(process.execPath,['server.mjs'],{
     cwd:new URL('./',import.meta.url),
-    env:{...process.env,AUTH_MODE:'local',DEMO_TEST:'1',DEMO_PORT:String(port),TRANSLATION_APPROVED:'0'},
+    env:{...process.env,AUTH_MODE:'local',DEMO_TEST:'1',DEMO_PORT:String(port),TRANSLATION_APPROVED:'0',
+      IG_WEBHOOK_ACCOUNT_ID:'123456',IG_WEBHOOK_USERNAME:'webhook_test',
+      IG_WEBHOOK_VERIFY_TOKEN:'example-test-token-1234567890',IG_WEBHOOK_APP_SECRET:'test-only-secret'},
   });
   t.after(async()=>{child.kill();if(child.exitCode===null&&child.signalCode===null)await once(child,'exit');rmSync(store,{force:true});});
   const signal=AbortSignal.timeout(10000);
@@ -81,6 +100,28 @@ test('本機身分：建立主帳戶、一次性邀請、子帳戶隔離與即�
   const contenders=await Promise.all([request('/api/setup',primary),request('/api/setup',primary)]);
   assert.deepEqual(contenders.map(item=>item.status).sort(),[200,409]);
   const {token:main}=await contenders.find(item=>item.ok).json();
+  const webhook=origin+'/webhooks/instagram';
+  const challenge='?hub.mode=subscribe&hub.challenge=4321&hub.verify_token=';
+  assert.equal((await fetch(webhook+challenge+'wrong',{signal})).status,403);
+  assert.equal(await (await fetch(webhook+challenge+'example-test-token-1234567890',{signal})).text(),'4321');
+  const event={sender:{id:'222'},recipient:{id:'123456'},timestamp:Date.now(),message:{mid:'example-message',text:'Instagram 測試私訊'}};
+  const payload=JSON.stringify({object:'instagram',entry:[
+    {id:'777',messaging:[event]},
+    {id:'123456',messaging:[event,{...event,message:{...event.message,mid:'echo',is_echo:true}}]},
+  ]});
+  const signed='sha256='+createHmac('sha256','test-only-secret').update(payload).digest('hex');
+  const deliver=signature=>fetch(webhook,{method:'POST',headers:{'x-hub-signature-256':signature},body:payload,signal});
+  assert.equal((await deliver('sha256='+'0'.repeat(64))).status,403);
+  assert.equal((await deliver(signed)).status,200);
+  assert.equal((await deliver(signed)).status,200);
+  const workspace=await (await request('/api/state',undefined,main)).json();
+  const ig=workspace.accounts.find(account=>account.handle==='@webhook_test');
+  assert.equal(ig.mode,'receive');
+  assert.equal(workspace.conversations.length,1);
+  const igPath='/api/conversations/'+workspace.conversations[0].id;
+  const inbox=await (await request(igPath,undefined,main)).json();
+  assert.deepEqual(inbox.messages.map(message=>message.text),['Instagram 測試私訊']);
+  assert.equal((await request(igPath+'/send',{text:'不應送出',version:inbox.version,requestId:'blocked-test'},main)).status,409);
   assert.equal((await request('/api/login',{id:'hsu'})).status,401);
   assert.equal((await request('/api/login',{...primary,password:'wrong'})).status,401);
   const result=await request('/api/login',{email:'MAIN@example.test',password:primary.password});

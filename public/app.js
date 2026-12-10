@@ -243,7 +243,7 @@ function matchingAccounts(){
 }
 function accountTable(){
   return `<div class="account-table assignment-table">${matchingAccounts().map(a=>`<article><span class="account-name">${tag(a)}<span><strong>${userText(a.handle)}</strong><small>${a.platform} · ${userText(a.alias)}</small></span></span>
-    <span class="status ${a.mode==='ready'?'active':a.mode==='expired'?'expired':'done'}"><i></i>${{ready:'模擬 API',expired:'授權失效',web:'官網操作'}[a.mode]}</span>
+    <span class="status ${['ready','receive'].includes(a.mode)?'active':a.mode==='expired'?'expired':'done'}"><i></i>${{ready:'模擬 API',receive:'Webhook 收訊',expired:'授權失效',web:'官網操作'}[a.mode]}</span>
     ${privileged()?`<label class="assignment-control">承接人<select data-assignment="${a.id}" aria-label="${tr('承接人')} · ${userText(a.handle)}">
       <option value="">未分配</option>${data.staff.filter(person=>!person.disabled).map(person=>`<option value="${person.id}" ${a.assignee===person.id?'selected':''}>${userText(person.name)} · ${tr(person.role)}</option>`).join('')}
     </select></label>`:`<span class="account-cap">由你承接</span>`}
@@ -567,8 +567,3 @@ async function start(){
   }catch(error){authError=error.message;loginScreen();}
 }
 void start();
-
-
-
-
-
