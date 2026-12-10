@@ -68,11 +68,25 @@ test('本機身分：建立主帳戶、一次性邀請、子帳戶隔離與即�
   const origin='http://127.0.0.1:'+port;
   const store=new URL('./.local/workspace-test.json',import.meta.url);
   rmSync(store,{force:true});
-  const child=spawn(process.execPath,['server.mjs'],{
+  const mockGraph=`
+    const upstream=globalThis.fetch;
+    let sent=false;
+    globalThis.fetch=async (url,options)=>{
+      if(url!=='https://graph.facebook.com/v27.0/123456/messages')return upstream(url,options);
+      const data=JSON.parse(options.body);
+      if(options.headers.Authorization!=='Bearer test-send-token'||data.recipient.id!=='222')return Response.json({error:{}},{status:403});
+      if(data.message.text==='關閉結果測試')throw new Error('test timeout');
+      if(data.message.text!=='  保留 Instagram 原文  '||sent)return Response.json({error:{}},{status:400});
+      sent=true;
+      return Response.json({message_id:'instagram-result'});
+    };
+  `;
+  const child=spawn(process.execPath,['--import=data:text/javascript,'+encodeURIComponent(mockGraph),'server.mjs'],{
     cwd:new URL('./',import.meta.url),
     env:{...process.env,AUTH_MODE:'local',DEMO_TEST:'1',DEMO_PORT:String(port),TRANSLATION_APPROVED:'0',
       IG_WEBHOOK_ACCOUNT_ID:'123456',IG_WEBHOOK_USERNAME:'webhook_test',
-      IG_WEBHOOK_VERIFY_TOKEN:'example-test-token-1234567890',IG_WEBHOOK_APP_SECRET:'test-only-secret'},
+      IG_WEBHOOK_VERIFY_TOKEN:'example-test-token-1234567890',IG_WEBHOOK_APP_SECRET:'test-only-secret',
+      IG_SEND_ACCESS_TOKEN:'test-send-token'},
   });
   t.after(async()=>{child.kill();if(child.exitCode===null&&child.signalCode===null)await once(child,'exit');rmSync(store,{force:true});});
   const signal=AbortSignal.timeout(10000);
@@ -117,11 +131,28 @@ test('本機身分：建立主帳戶、一次性邀請、子帳戶隔離與即�
   const workspace=await (await request('/api/state',undefined,main)).json();
   const ig=workspace.accounts.find(account=>account.handle==='@webhook_test');
   assert.equal(ig.mode,'receive');
+  assert.equal(ig.canSend,true);
   assert.equal(workspace.conversations.length,1);
   const igPath='/api/conversations/'+workspace.conversations[0].id;
   const inbox=await (await request(igPath,undefined,main)).json();
   assert.deepEqual(inbox.messages.map(message=>message.text),['Instagram 測試私訊']);
-  assert.equal((await request(igPath+'/send',{text:'不應送出',version:inbox.version,requestId:'blocked-test'},main)).status,409);
+  const send={text:'  保留 Instagram 原文  ',version:inbox.version,requestId:'first-instagram-message',recipient:'ignored'};
+  const delivered=await (await request(igPath+'/send',send,main)).json();
+  assert.equal(delivered.status,'accepted');
+  assert.deepEqual(await (await request(igPath+'/send',send,main)).json(),delivered);
+  const afterSend=await (await request(igPath,undefined,main)).json();
+  assert.equal(afterSend.messages.at(-1).text,send.text);
+  const rejected=await request(igPath+'/send',{text:'明確拒絕',version:afterSend.version,requestId:'explicit-denial'},main);
+  assert.equal(rejected.status,409);
+  const afterRejection=await (await request(igPath,undefined,main)).json();
+  assert.equal(afterRejection.messages.length,2);
+  const uncertain=await (await request(igPath+'/send',{text:'關閉結果測試',version:afterRejection.version,requestId:'timeout-test'},main)).json();
+  assert.equal(uncertain.status,'unknown');
+  const afterTimeout=await (await request(igPath,undefined,main)).json();
+  assert.equal(afterTimeout.messages.at(-1).status,'unknown');
+  assert.equal((await request(igPath+'/send',{...send,version:afterTimeout.version,requestId:'attempt-again'},main)).status,409);
+  assert.equal((await request(igPath+'/acknowledge_send',{version:afterTimeout.version},main)).status,200);
+  assert.equal((await (await request(igPath,undefined,main)).json()).blocked,null);
   assert.equal((await request('/api/login',{id:'hsu'})).status,401);
   assert.equal((await request('/api/login',{...primary,password:'wrong'})).status,401);
   const result=await request('/api/login',{email:'MAIN@example.test',password:primary.password});

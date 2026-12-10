@@ -84,7 +84,7 @@ const current = req => {
 let storageFault=false;
 let stateQueue=Promise.resolve();
 function withState(task){
-  if(!workspaceStore)return task();
+  if(!workspaceStore&&!igEnabled)return task();
   const pending=stateQueue.then(task);
   stateQueue=pending.catch(()=>{});
   return pending;
@@ -109,7 +109,15 @@ async function commit(ids,previousAssignee){await persist();notify(ids,previousA
 function requireRule(ok,status,message){if(!ok)throw Object.assign(new Error(message),{status});}
 const accountFor = c => findAccount(c.accountId);
 const keyFor = (user,c) => [user.id,c.accountId,c.id].join('/');
-const block = c => accountFor(c).mode==='receive'?'Instagram 目前僅接收訊息，請在官方收件匣回覆':accountFor(c).mode==='expired'?'帳號授權已失效':c.blocked;
+function block(c){
+  const account=accountFor(c);
+  if(account.mode==='expired')return '帳號授權已失效';
+  if(account.mode!=='receive')return c.blocked;
+  if(!igCanSend(account))return 'Instagram 目前僅接收訊息，請在官方收件匣回覆';
+  if(c.awaitingInstagramSend)return 'Instagram 發送結果待確認，請先到官方收件匣核對';
+  const incoming=c.messages.reduce((latest,message)=>message.direction==='in'?Math.max(latest,message.at):latest,0);
+  return Date.now()-incoming>=24*60*60*1000?'已超過 24 小時回覆期限，請等對方傳送新訊息':null;
+}
 const conversationFor = (user,id) => {
   const c=db.conversations.find(item=>item.id===id);
   requireRule(c && authorized(user,accountFor(c)),404,'找不到對話');
@@ -173,7 +181,42 @@ const igUsername=process.env.IG_WEBHOOK_USERNAME;
 const igVerify=process.env.IG_WEBHOOK_VERIFY_TOKEN;
 const igSecret=process.env.IG_WEBHOOK_APP_SECRET;
 const igEnabled=localAuth&&/^\d{1,32}$/.test(igAccount||'')&&/^@?[a-z0-9._]{1,30}$/i.test(igUsername||'')&&igVerify?.length>=24&&!!igSecret;
+const igSendToken=process.env.IG_SEND_ACCESS_TOKEN?.trim();
+const igCanSend=account=>igEnabled&&!!igSendToken&&account.mode==='receive'&&account.platform==='Instagram'&&account.providerId===igAccount;
 const nextId=items=>String(items.reduce((max,item)=>Math.max(max,Number(item.id)),0)+1);
+
+async function sendInstagram(user,c,account,{text},draftKey,requestKey){
+  requireRule(igCanSend(account)&&/^\d{1,32}$/.test(c.providerParticipant||''),409,'Instagram 回覆設定尚未完成');
+  requireRule([...text].length<=1000,400,'Instagram 回覆最多 1000 個字元');
+  const m={id:randomUUID(),direction:'out',text,by:user.id,at:Date.now(),accountId:account.id,status:'unknown'};
+  const action={messageId:m.id,status:'unknown'};
+  db.requests[requestKey]=action;
+  c.awaitingInstagramSend=m.id;
+  c.messages.push(m);
+  c.version++;
+  await persist();
+  const delivery=await connectors.InstagramUnified.sendText({
+    account:account.providerId,version:'v27.0',token:igSendToken,recipient:c.providerParticipant,text,
+  });
+  if(delivery.state==='failed'){
+    c.messages.pop();
+    delete c.awaitingInstagramSend;
+    db.requests[requestKey]={status:'failed'};
+    await commit([c.accountId]);
+    requireRule(false,409,'Instagram 拒絕發送，請確認存取權杖及訊息權限');
+  }
+  if(delivery.state==='accepted'){
+    m.status='accepted';
+    m.providerMessageId=delivery.id;
+    action.status='accepted';
+    delete c.awaitingInstagramSend;
+  }
+  c.at=Math.max(c.at,m.at);
+  db.drafts[draftKey]='';
+  audit(user,c,'send');
+  await commit([c.accountId]);
+  return action;
+}
 
 async function receiveInstagram(req,res,url){
   requireRule(igEnabled,503,'Instagram Webhook 尚未啟用');
@@ -348,7 +391,7 @@ async function dispatch(req,res){
       return json(res,matches);
     }
     if(path==='/api/state' && req.method==='GET'){
-      const accounts=db.accounts.filter(a=>authorized(user,a));
+      const accounts=db.accounts.filter(a=>authorized(user,a)).map(a=>igCanSend(a)?{...a,canSend:true}:a);
       const conversations=db.conversations.filter(c=>authorized(user,accountFor(c))).sort((a,b)=>b.at-a.at).map(c=>{
         const {messages,...summary}=c;
         const seen=db.read[user.id]?.[c.id]||0;
@@ -430,7 +473,11 @@ async function dispatch(req,res){
     const account=accountFor(c);
     const draftKey=keyFor(user,c);
     const requestKey=[draftKey,data.requestId].join('/');
-    if(action==='send' && db.requests[requestKey]) return json(res,db.requests[requestKey]);
+    if(action==='send' && db.requests[requestKey]){
+      const result=db.requests[requestKey];
+      requireRule(result.status!=='failed',409,'Instagram 拒絕發送，請確認存取權杖及訊息權限');
+      return json(res,result);
+    }
     if(action==='read'){
       db.read[user.id]??={};
       db.read[user.id][id]=Math.max(db.read[user.id][id]||0,Math.min(c.messages.length,Math.max(0,Number(data.seen)||0)));
@@ -467,14 +514,18 @@ async function dispatch(req,res){
       return json(res,{});
     }
     requireRule(c.version===data.version,409,'對話已有更新，請確認新內容後再操作。');
-    if(action==='complete' || action==='reopen'){
+    if(action==='acknowledge_send'){
+      requireRule(account.assignee===user.id&&c.awaitingInstagramSend,403,'只有承接人可以解除待確認狀態');
+      delete c.awaitingInstagramSend;
+    }else if(action==='complete' || action==='reopen'){
       requireRule(c.owner===user.id || privileged(user),403,'此對話由其他同事處理');
       c.state=action==='complete'?'done':c.owner?'active':'new';
     }else if(action==='send'){
       requireRule(account.assignee===user.id && c.state==='active',403,'只有承接此社群帳號的使用者可以回覆');
-      requireRule(account.mode==='ready' && !block(c),409,block(c)||'此帳號僅能在官網操作');
+      requireRule((account.mode==='ready'||igCanSend(account)) && !block(c),409,block(c)||'此帳號僅能在官網操作');
       requireRule(typeof data.text==='string' && data.text.trim().length && data.text.length<=4000,400,'請輸入 1 至 4000 字元');
       requireRule(typeof data.requestId==='string' && /^[a-z0-9-]{8,64}$/i.test(data.requestId),400,'缺少發送請求識別碼');
+      if(igCanSend(account))return json(res,await sendInstagram(user,c,account,data,draftKey,requestKey));
       const m={id:randomUUID(),direction:'out',text:data.text,by:user.id,at:Date.now(),accountId:account.id,status:'simulated'};
       if(eligible(m,db.language)){m.language=db.language;m.translationState='pending';}
       c.messages.push(m);
@@ -494,7 +545,7 @@ async function dispatch(req,res){
   }
 }
 export const server=createServer({requestTimeout:15000,headersTimeout:10000,connectionsCheckingInterval:5000},(req,res)=>{
-  if(workspaceStore && req.url.startsWith('/api/'))void withState(()=>dispatch(req,res));
+  if((workspaceStore||igEnabled) && req.url.startsWith('/api/'))void withState(()=>dispatch(req,res));
   else void dispatch(req,res);
 });
 server.listen(port,bind,()=>{

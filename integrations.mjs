@@ -93,7 +93,7 @@ function meta({ object, base, payload }) {
           body:JSON.stringify({recipient:{id:recipient}, message:{text}, ...payload}),
           signal:AbortSignal.timeout(10000),
         });
-        if (response.status>=500) return {state:'unknown'};
+        if (response.status>=500 || response.status===408) return {state:'unknown'};
         if (!response.ok) return {state:'failed', code:response.status};
         const result=await response.json();
         return result.message_id ? {state:'accepted', id:result.message_id} : {state:'unknown'};
@@ -106,6 +106,7 @@ function meta({ object, base, payload }) {
 
 export const connectors = {
   Instagram: meta({object:'instagram',base:'https://graph.instagram.com'}),
+  InstagramUnified: meta({object:'instagram',base:'https://graph.facebook.com'}),
   Facebook: meta({object:'page',base:'https://graph.facebook.com',payload:{messaging_type:'RESPONSE'}}),
   TikTok: {
     async sendText({businessId,conversationId,token,text,approved=false},transport=fetch){

@@ -204,7 +204,7 @@ function message(m,c,a){
     <div class="message-content"><div class="bubble">
       ${m.type?`<div class="media-label">${tr(m.type)}</div><a href="${data.platforms[a.platform].url}" target="_blank" rel="noopener">在官方收件匣查看 ${icon('external',13)}</a>`:`<div class="message-text">${userText(m.text)}</div>`}
       ${m.translation?`<div class="translation"><button data-act="translation" data-value="${esc(c.id+'/'+m.id)}" aria-expanded="${!hidden}">${icon('world',14)} 譯文 ${icon(hidden?'right':'down',12)}</button>${hidden?'':`<div>${userText(m.translation)}</div>`}</div>`:m.translationState==='pending'?'<div class="translation">翻譯處理中…</div>':m.translationState==='failed'?`<div class="translation">翻譯失敗 <button data-act="retry" data-value="${esc(m.id)}">重試</button></div>`:''}
-    </div><div class="message-meta">${outgoing?`${esc(person?.name||'員工')} · `:''}${clock(m.at)}${outgoing?` <span>${icon('check',13)} 模擬送出</span>`:''}</div></div></div>`;
+    </div><div class="message-meta">${outgoing?`${esc(person?.name||'員工')} · `:''}${clock(m.at)}${outgoing?` <span>${icon(m.status==='unknown'?'info':'check',13)} ${m.status==='accepted'?'已送出':m.status==='unknown'?'結果待確認':'模擬送出'}</span>`:''}</div></div></div>`;
 }
 function chat(){
   const c=detail, a=c&&getAccount(c.accountId);
@@ -220,12 +220,13 @@ function chat(){
   <header class="chat-head"><button class="icon-btn back" data-act="back" aria-label="返回對話清單">${icon('back')}</button>
   <button class="contact" data-act="details" aria-expanded="${showDetails}">${avatar(c.name,c.color)}<span><strong title="${userText(c.name)}">${userText(c.name)} ${icon('down',13)}</strong><span>${tag(a)} ${a.platform}<i></i><b title="${userText(a.handle)}">${userText(a.handle)}</b></span></span></button>
   <div class="chat-actions"><a class="icon-btn export" href="${endpoint(c.id,'export')}" download aria-label="匯出文字檔" title="匯出文字檔">${icon('download',18)}</a><button class="owner" data-act="${privileged()?'account-assignment':''}" title="承接人" ${privileged()?'':'disabled'}><span>承接人</span>${owner?avatar(owner.name,owner.color,'tiny'):''}<strong>${owner?userText(owner.name):'未指派'}</strong>${icon('down',13)}</button><button class="icon-btn" data-act="menu" data-value="actions" aria-label="對話操作" title="對話操作">${icon('more',19)}</button></div></header>
-  <div class="conversation-status"><span class="status ${c.state}"><i></i>${states[c.state]}</span><div><button class="simulate" data-act="menu" data-value="simulate" ${a.mode!=='ready'?'disabled':''}>${icon('spark',14)} 模擬來訊</button></div></div>
+  <div class="conversation-status"><span class="status ${c.state}"><i></i>${states[c.state]}</span><div>${a.mode==='ready'?`<button class="simulate" data-act="menu" data-value="simulate">${icon('spark',14)} 模擬來訊</button>`:''}</div></div>
   <div class="timeline" id="timeline" role="log" aria-label="訊息歷史">
     <div class="thread"><div class="history-line">${before>0?'<button class="text-button" data-act="history">載入更早訊息</button>':''}</div>
     ${displayed.map((m,i)=>`<div>${i===0||dateFormat.format(displayed[i-1].at)!==dateFormat.format(m.at)?`<div class="date"><span></span><time>${dateFormat.format(m.at)}</time><span></span></div>`:''}${message(m,c,a)}</div>`).join('')}
   </div></div>
   <footer class="composer-area">
+    ${c.awaitingInstagramSend?`<div class="notice"><a href="${data.platforms[a.platform].url}" target="_blank" rel="noopener">開啟官方收件匣</a>${owner?.id===data.user.id?'<button data-act="acknowledge-send">我已核對，恢復回覆</button>':''}</div>`:''}
     ${notice||changed?`<div class="notice" role="status">${icon('info',16)}<span>${esc(notice||tr('對話有新變動，請確認後再送出。'))}</span>${changed?'<button data-act="confirm">確認最新內容</button>':'<button data-act="dismiss" aria-label="關閉提示">'+icon('close',15)+'</button>'}</div>`:''}
     <div class="composer"><div class="reply-identity">${tag(a)}<span>${tr('以 {account} 回覆',{account:'<strong>'+a.platform+' · '+userText(a.handle)+'</strong>'})}</span></div>
     <textarea id="draft" aria-label="回覆訊息" maxlength="4000" placeholder="${esc(reason||tr('輸入回覆…'))}" ${!canReply()&&!offline&&!draft?'disabled':''}>${userText(draft)}</textarea>
@@ -243,7 +244,7 @@ function matchingAccounts(){
 }
 function accountTable(){
   return `<div class="account-table assignment-table">${matchingAccounts().map(a=>`<article><span class="account-name">${tag(a)}<span><strong>${userText(a.handle)}</strong><small>${a.platform} · ${userText(a.alias)}</small></span></span>
-    <span class="status ${['ready','receive'].includes(a.mode)?'active':a.mode==='expired'?'expired':'done'}"><i></i>${{ready:'模擬 API',receive:'Webhook 收訊',expired:'授權失效',web:'官網操作'}[a.mode]}</span>
+    <span class="status ${['ready','receive'].includes(a.mode)?'active':a.mode==='expired'?'expired':'done'}"><i></i>${{ready:'模擬 API',receive:a.canSend?'Instagram 收發':'Webhook 收訊',expired:'授權失效',web:'官網操作'}[a.mode]}</span>
     ${privileged()?`<label class="assignment-control">承接人<select data-assignment="${a.id}" aria-label="${tr('承接人')} · ${userText(a.handle)}">
       <option value="">未分配</option>${data.staff.filter(person=>!person.disabled).map(person=>`<option value="${person.id}" ${a.assignee===person.id?'selected':''}>${userText(person.name)} · ${tr(person.role)}</option>`).join('')}
     </select></label>`:`<span class="account-cap">由你承接</span>`}
@@ -477,7 +478,8 @@ async function send(){
   document.querySelector('#send').disabled=true;
   try{
     await flushDraft(key,id);
-    await api(endpoint(id,'send'),{text:value,version,requestId});
+    const delivery=await api(endpoint(id,'send'),{text:value,version,requestId});
+    if(delivery.status==='unknown')notice=tr('Instagram 發送結果待確認，請先到官方收件匣核對');
     uncertain=null;
     draftValues.delete(key);
     if(selection===id)composerVersion=undefined;
@@ -541,6 +543,14 @@ root.addEventListener('click',async e=>{
       if(updated)updated.scrollTop=previousTop+updated.scrollHeight-previousHeight;
       return;
 
+    }
+    if(act==='acknowledge-send'){
+      if(window.confirm(tr('請先確認官方收件匣是否已送出這則訊息。解除後不會自動重送。'))){
+        await api(endpoint(detail.id,'acknowledge_send'),{version:detail.version});
+        notice='';
+        await refresh();
+      }
+      return;
     }
     if(['complete','reopen','retry','simulate'].includes(act)){
       const c=detail;
