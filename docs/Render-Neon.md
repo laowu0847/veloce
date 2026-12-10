@@ -36,3 +36,11 @@ node --env-file=.env.neon ops/neon-workspace.mjs import .local/workspace.json
 2. 到 Render 的 `veloce-inbox → Environment`，新增 `GOOGLE_CLOUD_PROJECT`（Google Cloud 專案 ID）及 `GOOGLE_TRANSLATION_SERVICE_ACCOUNT_JSON`（完整 JSON 內容）。將 `TRANSLATION_APPROVED` 設為 `1` 後儲存並部署。JSON 只需儲存在 Render 的環境變數中。
 3. 在 Veloce 的「設定 → 訊息翻譯」選擇目標語言。新收到的 Instagram 文字私訊及已送出的文字回覆會自動翻譯。已存在的訊息可點訊息下方的「翻譯」。啟用後，待翻譯的訊息文字會送交 Google Cloud。
 
+## 免綁卡的瀏覽器翻譯
+
+用支援內建翻譯的電腦版 Chrome 開啟收件匣，在 Instagram 對話上方按「啟用自動翻譯」。語言包下載完成後，開啟對話會自動翻譯新舊私訊及已送出的回覆。遇到新的來源語言時，依提示下載對應語言包。目標語言可在「設定 → 訊息翻譯」調整。
+
+這個模式在使用者的瀏覽器產生譯文，無須在 Render 設定 Google Cloud 憑證。若已啟用 Cloud Translation，Veloce 會繼續使用原本的雲端服務。
+
+Windows 使用者可從 Veloce 首頁下載桌面啟動器。它會優先以 Chrome 開啟 Veloce 獨立視窗，其次使用 Edge。桌面啟動器和網站使用同一個線上工作區。
+

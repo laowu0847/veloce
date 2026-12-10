@@ -1,4 +1,5 @@
 import {appearance, languages, palettes, layouts, setAppearance, tr, localize} from './i18n.js';
+import {browserTranslation} from './local-translation.mjs';
 const root=document.querySelector('#app');
 const icons={
  download:'<path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/>',
@@ -198,15 +199,48 @@ function inbox(){
     <div class="tabs" aria-label="快速篩選">${filters.map(value=>`<button class="${filter===value?'picked':''}" aria-pressed="${filter===value}" data-act="filter" data-value="${value}">${value}</button>`).join('')}</div>
   </div><div class="rows" id="rows">${rows()}</div></section>${chat()}</main>`;
 }
+const localTranslation=browserTranslation(globalThis);
+const localResults=new Map();
+let localEnabled=localStorage.getItem('veloce-local-translation')==='1';
+let localLoading=false, localError=false;
+const localKey=(c,m)=>[data.user.id,c.id,m.id,data.language].join('/');
+const useLocal=a=>a?.mode==='receive'&&!data.liveTranslation;
+const hasText=m=>m.text&&/\p{L}/u.test(m.text)&&!/^https?:\/\/\S+$/i.test(m.text.trim());
+function localTranslationControl(){
+  if(!localTranslation.supported)return '<span>請用支援本機翻譯的電腦版瀏覽器</span>';
+  if(localLoading)return '<span role="status">正在準備翻譯…</span>';
+  if(localError)return '<button class="simulate" data-act="enable-local-translation">重試下載語言包</button>';
+  if(!localEnabled)return '<button class="simulate" data-act="enable-local-translation">啟用自動翻譯</button>';
+  if(detail && [...history,...detail.messages].some(m=>localResults.get(localKey(detail,m))?.state==='download')){
+    return '<button class="simulate" data-act="enable-local-translation">下載語言包</button>';
+  }
+  return '<span>本機自動翻譯已啟用</span>';
+}
+function translateVisibleMessages(){
+  if(!localEnabled||localLoading||!localTranslation.supported||!detail||page!=='inbox'||!useLocal(getAccount(detail.accountId)))return;
+  const c=detail, language=data.language;
+  const jobs=[];
+  for(const m of [...history,...c.messages]){
+    const key=localKey(c,m);
+    if(!hasText(m)||localResults.has(key))continue;
+    localResults.set(key,{state:'pending'});
+    jobs.push(localTranslation.translate(m.text,language)
+      .then(result=>{if(localResults.has(key))localResults.set(key,result);})
+      .catch(()=>{if(localResults.has(key))localResults.set(key,{state:'failed'});}));
+  }
+  if(jobs.length)void Promise.all(jobs).then(()=>{if(data&&detail?.id===c.id&&page==='inbox')render();});
+}
 function message(m,c,a){
   const outgoing=m.direction==='out', person=outgoing?getStaff(m.by):null;
   const hidden=hiddenTranslations.has(c.id+'/'+m.id);
+  const local=useLocal(a)&&localEnabled?localResults.get(localKey(c,m)):null;
+  const translation=local?.translation||m.translation;
   return `<div class="message ${outgoing?'out':'in'}" data-message="${esc(m.id)}">
     ${outgoing?'':avatar(c.name,c.color,'small')}
     <div class="message-content"><div class="bubble">
       ${m.type?`<div class="media-label">${tr(m.type)}</div><a href="${data.platforms[a.platform].url}" target="_blank" rel="noopener">在官方收件匣查看 ${icon('external',13)}</a>`:`<div class="message-text">${userText(m.text)}</div>`}
-      ${m.translation?`<div class="translation"><button data-act="translation" data-value="${esc(c.id+'/'+m.id)}" aria-expanded="${!hidden}">${icon('world',14)} 譯文 ${icon(hidden?'right':'down',12)}</button>${hidden?'':`<div>${userText(m.translation)}</div>`}</div>`:m.translationState==='pending'?'<div class="translation">翻譯處理中…</div>':m.translationState==='failed'?`<div class="translation">翻譯失敗 <button data-act="retry" data-value="${esc(m.id)}">重試</button></div>`:''}
-      ${a.mode==='receive' && m.text && /\p{L}/u.test(m.text) && !/^https?:\/\/\S+$/i.test(m.text.trim()) && !m.translation && (!m.translationState || m.translationState==='ready'&&m.language!==data.language) ? `<div class="translation">${data.liveTranslation?`<button data-act="translate" data-value="${esc(m.id)}">${icon('world',14)} 翻譯</button>`:'翻譯服務未啟用'}</div>`:''}
+      ${translation?`<div class="translation"><button data-act="translation" data-value="${esc(c.id+'/'+m.id)}" aria-expanded="${!hidden}">${icon('world',14)} 譯文 ${icon(hidden?'right':'down',12)}</button>${hidden?'':`<div>${userText(translation)}</div>`}</div>`:m.translationState==='pending'?'<div class="translation">翻譯處理中…</div>':m.translationState==='failed'?`<div class="translation">翻譯失敗 <button data-act="retry" data-value="${esc(m.id)}">重試</button></div>`:''}
+      ${a.mode==='receive' && m.text && /\p{L}/u.test(m.text) && !/^https?:\/\/\S+$/i.test(m.text.trim()) && !m.translation && (!m.translationState || m.translationState==='ready'&&m.language!==data.language) ? `<div class="translation">${data.liveTranslation?`<button data-act="translate" data-value="${esc(m.id)}">${icon('world',14)} 翻譯</button>` : local?.state==='failed'?'本機翻譯失敗':local?.state==='unavailable'?'這個語言組合無法翻譯':''}</div>`:''}
     </div><div class="message-meta">${outgoing?`${esc(person?.name||'員工')} · `:''}${clock(m.at)}${outgoing?` <span>${icon(m.status==='unknown'?'info':'check',13)} ${m.status==='accepted'?'已送出':m.status==='unknown'?'結果待確認':'模擬送出'}</span>`:''}</div></div></div>`;
 }
 function chat(){
@@ -223,7 +257,7 @@ function chat(){
   <header class="chat-head"><button class="icon-btn back" data-act="back" aria-label="返回對話清單">${icon('back')}</button>
   <button class="contact" data-act="details" aria-expanded="${showDetails}">${avatar(c.name,c.color)}<span><strong title="${userText(c.name)}">${userText(c.name)} ${icon('down',13)}</strong><span>${tag(a)} ${a.platform}<i></i><b title="${userText(a.handle)}">${userText(a.handle)}</b></span></span></button>
   <div class="chat-actions"><a class="icon-btn export" href="${endpoint(c.id,'export')}" download aria-label="匯出文字檔" title="匯出文字檔">${icon('download',18)}</a><button class="owner" data-act="${privileged()?'account-assignment':''}" title="承接人" ${privileged()?'':'disabled'}><span>承接人</span>${owner?avatar(owner.name,owner.color,'tiny'):''}<strong>${owner?userText(owner.name):'未指派'}</strong>${icon('down',13)}</button><button class="icon-btn" data-act="menu" data-value="actions" aria-label="對話操作" title="對話操作">${icon('more',19)}</button></div></header>
-  <div class="conversation-status"><span class="status ${c.state}"><i></i>${states[c.state]}</span><div>${a.mode==='ready'?`<button class="simulate" data-act="menu" data-value="simulate">${icon('spark',14)} 模擬來訊</button>`:''}</div></div>
+  <div class="conversation-status"><span class="status ${c.state}"><i></i>${states[c.state]}</span><div>${a.mode==='ready'?`<button class="simulate" data-act="menu" data-value="simulate">${icon('spark',14)} 模擬來訊</button>`:useLocal(a)?localTranslationControl():''}</div></div>
   <div class="timeline" id="timeline" role="log" aria-label="訊息歷史">
     <div class="thread"><div class="history-line">${before>0?'<button class="text-button" data-act="history">載入更早訊息</button>':''}</div>
     ${displayed.map((m,i)=>`<div>${i===0||dateFormat.format(displayed[i-1].at)!==dateFormat.format(m.at)?`<div class="date"><span></span><time>${dateFormat.format(m.at)}</time><span></span></div>`:''}${message(m,c,a)}</div>`).join('')}
@@ -292,7 +326,7 @@ function settingsPage(){
   ${appearancePanel()}
   ${authConfig.mode==='local'&&privileged()?membershipPanel():''}
   ${authConfig.mode==='demo'?`<section><h2>展示情境</h2><p>切換後，所有展示員工都會看到更新。</p><label>帳號數量 <select id="large" ${privileged()?'':'disabled'}><option value="false">少量帳號</option><option value="true" ${data.large?'selected':''}>50 個帳號</option></select></label></section>`:''}
-  <section><h2>訊息翻譯</h2><p>${authConfig.mode==='demo'?'展示模式可翻譯內建示例。此設定套用於後續收訊與回覆。':data.liveTranslation?'新收到的訊息與已送出的回覆會自動翻譯。舊訊息可在對話中手動翻譯。':'工作區尚未啟用實際訊息翻譯'}</p><label>目標語言 <select id="language" ${privileged()?'':'disabled'}>${languageOptions(data.language)}</select></label>${privileged()?'':'<p>由主帳戶調整。</p>'}</section>
+  <section><h2>訊息翻譯</h2><p>${authConfig.mode==='demo'?'展示模式可翻譯內建示例。此設定套用於後續收訊與回覆。':data.liveTranslation?'新收到的訊息與已送出的回覆會自動翻譯。舊訊息可在對話中手動翻譯。':'譯文在此瀏覽器產生。首次使用需要下載語言包。'}</p>${authConfig.mode==='local'&&!data.liveTranslation?localTranslationControl():''}<label>目標語言 <select id="language" ${privileged()?'':'disabled'}>${languageOptions(data.language)}</select></label>${privileged()?'':'<p>由主帳戶調整。</p>'}</section>
   <section><h2>${authConfig.mode==='local'?'目前帳戶':'展示員工'}</h2><p>${tr('目前以 {name}（{role}）操作。',{name:userText(data.user.name),role:tr(data.user.role)})}</p>${authConfig.mode==='local'?profileForm():'<button class="outline" data-act="menu" data-value="profile">切換展示員工</button>'}</section>
   </div></main>`;
 }
@@ -331,6 +365,7 @@ function render(bottom=false){
   if(list)listScroll=list.scrollTop;
   document.title=tr('Veloce 社群收件匣');
   root.innerHTML=localize(navigation()+`<div class="workspace">${topbar()}${page==='inbox'?inbox():page==='accounts'?accountsPage():settingsPage()}</div>`+menuHtml());
+  translateVisibleMessages();
   const newList=document.querySelector('#rows');
   if(newList)newList.scrollTop=listScroll;
   const next=document.querySelector('#timeline');
@@ -510,6 +545,22 @@ root.addEventListener('click',async e=>{
     await refresh();return;
   }
   if(act==='theme'||act==='layout'){setAppearance({[act]:value});render();root.querySelector('[data-act="'+act+'"][data-value="'+value+'"]')?.focus();return;}
+  if(act==='enable-local-translation'){
+    if(localLoading||!localTranslation.supported)return;
+    localLoading=true;
+    const ready=localTranslation.enable(data.language);
+    render();
+    try{localError=!(await ready);}
+    catch{localError=true;}
+    finally{localLoading=false;}
+    if(!localError||localEnabled){
+      localEnabled=true;
+      localStorage.setItem('veloce-local-translation','1');
+      for(const [key,result] of localResults)if(['download','failed','unavailable'].includes(result.state))localResults.delete(key);
+    }
+    if(data)render();
+    return;
+  }
   if(act==='send'){void send();return;}
   if(act==='menu'){
     anchor=button.getBoundingClientRect();menu=menu===value?'':value;accountQuery='';render();

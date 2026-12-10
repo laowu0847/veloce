@@ -181,6 +181,7 @@ async function translate(c,m,lang=m.language||db.language){
   }finally{translationJobs.delete(key);}
 }
 const assets={'/':['index.html','text/html'],'/i18n.js':['i18n.js','text/javascript'],'/app.js':['app.js','text/javascript'],'/style.css':['style.css','text/css']};
+assets['/local-translation.mjs']=['local-translation.mjs','text/javascript'];
 const websiteAssets={'/':['site.html','text/html'],'/site.css':['site.css','text/css'],'/register':['index.html','text/html'],'/login':['index.html','text/html'],'/invite':['index.html','text/html'],'/dashboard':['index.html','text/html']};
 
 const instagramWebhookPath='/webhooks/instagram';

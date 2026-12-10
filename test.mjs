@@ -7,6 +7,35 @@ import { once } from 'node:events';
 import { connectors, googleServiceAccountToken, googleTranslation } from './integrations.mjs';
 
 import { openNeonWorkspace, newWorkspace } from './workspace-store.mjs';
+import { browserTranslation } from './public/local-translation.mjs';
+
+test('瀏覽器本機翻譯：首次下載，後續依原文語言自動翻譯',async()=>{
+  const downloaded=new Set();
+  const calls=[];
+  const Detector={
+    availability:async()=> 'downloadable',
+    create:async()=>({detect:async text=>[{detectedLanguage:text.startsWith('Bon')?'fr':'en-US'}]}),
+  };
+  const Translator={
+    availability:async({sourceLanguage,targetLanguage})=>downloaded.has(sourceLanguage+'/'+targetLanguage)?'available':'downloadable',
+    create:async({sourceLanguage,targetLanguage})=>{
+      const pair=sourceLanguage+'/'+targetLanguage;
+      calls.push(pair);
+      downloaded.add(pair);
+      return {translate:async text=>text==='Hello'?'你好':'您好'};
+    },
+  };
+  const local=browserTranslation({LanguageDetector:Detector,Translator});
+  assert.equal(browserTranslation({}).supported,false);
+  assert.deepEqual(await local.translate('Hello','zh-Hans'),{state:'download'});
+  assert.equal(await local.enable('zh-Hans'),true);
+  assert.deepEqual(await local.translate('Hello','zh-Hans'),{state:'ready',translation:'你好'});
+  assert.deepEqual(await local.translate('Hello','en'),{state:'ready'});
+  assert.deepEqual(await local.translate('Bonjour','zh-Hans'),{state:'download'});
+  assert.equal(await local.enable('zh-Hans'),true);
+  assert.deepEqual(await local.translate('Bonjour','zh-Hans'),{state:'ready',translation:'您好'});
+  assert.deepEqual(calls,['en/zh','fr/zh']);
+});
 
 test('翻譯服務帳戶：簽署憑證並共用短期權杖',async()=>{
   const {publicKey,privateKey}=generateKeyPairSync('rsa',{modulusLength:2048});

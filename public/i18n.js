@@ -1,4 +1,13 @@
 const messages = {
+  "啟用自動翻譯": ["开启自动翻译", "Enable automatic translation"],
+  "正在準備翻譯…": ["正在准备翻译…", "Preparing translation…"],
+  "下載語言包": ["下载语言包", "Download language pack"],
+  "重試下載語言包": ["重试下载语言包", "Retry language pack download"],
+  "本機自動翻譯已啟用": ["本机自动翻译已开启", "On-device translation is on"],
+  "本機翻譯失敗": ["本机翻译失败", "On-device translation failed"],
+  "這個語言組合無法翻譯": ["这个语言组合无法翻译", "This language pair is unavailable"],
+  "請用支援本機翻譯的電腦版瀏覽器": ["请用支持本机翻译的桌面浏览器", "Use a desktop browser with on-device translation"],
+  "譯文在此瀏覽器產生。首次使用需要下載語言包。": ["译文在此浏览器生成。首次使用需要下载语言包。", "Translations run in this browser. First use requires a language pack download."],
   "翻譯": ["翻译", "Translate"],
   "已歸檔": ["已归档", "Archived"],
   "歸檔": ["归档", "Archive"],
