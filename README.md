@@ -44,18 +44,6 @@ node server.mjs
 
 本機工作區只監聽 127.0.0.1，資料保存在 .local/workspace.json。密碼以 scrypt 雜湊儲存，伺服器重啟後需重新登入。跨機登入需要在伺服器部署，使用 HTTPS 反向代理轉送至 Node 服務，並配置資料持久化、備份和復原。若之後部署，設定 SITE_ORIGIN 為 HTTPS 網站來源。新工作區須另外設定至少 24 字元的 SITE_SETUP_KEY 作為首次註冊用的啟用碼。
 
-## 從網站下載 Windows 桌面啟動器
-
-首頁「Windows 下載」提供已建置的免安裝執行檔。程式使用 Microsoft Edge 應用程式視窗開啟相同網站。這份執行檔連到本機工作區，需先啟動 4174 服務。
-
-若之後部署到 HTTPS 網站，使用實際的登入網址重新建置，並隨網站提供下載。
-
-```powershell
-.\windows\build-launcher.ps1 -WebsiteUrl 'https://your-domain.example/login'
-```
-
-輸出為 public/downloads/Veloce-Desktop.exe。在 Windows 直接執行即可使用。這是未簽章的 Edge 桌面啟動器。
-
 ## 介面、自訂配色與文字匯出
 
 - 在「設定 → 介面外觀」切換介面語言，從脈衝、經典、專注、緊湊、夜間選擇主題，並可獨立搭配 13 款配色。脈衝與電光紫是新版預設，偏好保存在目前瀏覽器。
@@ -77,15 +65,16 @@ node --test test.mjs
 
 ## Windows 桌面版
 
-先保持本機展示伺服器執行。具備 npm 與套件下載環境後，開另一個 PowerShell 視窗。
+執行以下指令，在 `dist/Veloce-Setup.exe` 取得 64 位元 Windows 安裝檔。
 
 ```powershell
-npm install
-npm run desktop
+npm ci
 npm run build:win
 ```
 
-建置目標為 dist 內的 NSIS 安裝程式。移除時從 Windows「設定 → 應用程式 → 已安裝的應用程式」卸載 Veloce。展示資料由本機服務保存在本資料夾的 .local，備份或還原須先停止服務，再複製或還原 demo.json。與平台的登入工作階段由系統瀏覽器管理。本環境缺少 npm，Electron 啟動、安裝包建置與卸載尚待驗證。
+安裝後從開始功能表開啟 Veloce。程式附帶收件匣介面，使用原本的 Veloce 帳號連線到線上工作區。可從 Windows「設定 → 應用程式」解除安裝。
+
+要從網站提供下載，請將安裝檔上傳至可公開下載的 HTTPS 位置，並在 Render 設定 `VELOCE_WINDOWS_DOWNLOAD_URL`。
 
 ## 接續開發
 

@@ -8,7 +8,7 @@ Render 執行網站和 Node 服務。Neon PostgreSQL 保存成員、邀請、社
 2. 把此專案的原始碼放進你能授權 Render 讀取的程式碼倉庫。保持 `render.yaml` 在倉庫根目錄。不要上傳 `.env`、`.local`、備份或其他秘密。
 3. 從 [Render Dashboard](https://dashboard.render.com/) 建立 Blueprint，連到該倉庫，確認 `veloce-inbox` 的方案是 Free，並填入 `DATABASE_URL`。配置會產生首次註冊用的 `SITE_SETUP_KEY`，部署後可在服務的 Environment 頁查看。
 4. 從 Render 開啟分配到的 `https://…onrender.com` 網址。全新工作區在「註冊主帳戶」貼上啟用碼，註冊後可建立子帳戶的邀請。沿用既有本機帳戶時，先依下方步驟把本機工作區匯入全新資料庫。
-5. 如需桌面下載，在 Windows 執行 `./windows/build-launcher.ps1 -WebsiteUrl 'https://你的服務.onrender.com/login'`，將 `public/downloads` 裡新建的 EXE 和 `desktop.origin` 一起提交，再於 Render 手動部署。網站會檢查下載版的網址是否與網站相同。
+5. 如需在首頁提供 Windows 安裝檔，將 `dist/Veloce-Setup.exe` 上傳至可公開下載的 HTTPS 位置，在 Render 設定 `VELOCE_WINDOWS_DOWNLOAD_URL` 為檔案網址。
 
 [Render Blueprint 設定](https://render.com/docs/blueprint-spec) · [Render 免費方案](https://render.com/docs/free) · [Neon 驅動程式](https://neon.com/docs/serverless/serverless-driver)
 
@@ -42,5 +42,5 @@ node --env-file=.env.neon ops/neon-workspace.mjs import .local/workspace.json
 
 這個模式在使用者的瀏覽器產生譯文，無須在 Render 設定 Google Cloud 憑證。若已啟用 Cloud Translation，Veloce 會繼續使用原本的雲端服務。
 
-Windows 使用者可從 Veloce 首頁下載桌面啟動器。它會優先以 Chrome 開啟 Veloce 獨立視窗，其次使用 Edge。桌面啟動器和網站使用同一個線上工作區。
+Windows 使用者可安裝 Veloce 獨立程式。程式與網站共用同一個線上工作區。免付費的瀏覽器翻譯請在支援該功能的電腦版 Chrome 使用。
 

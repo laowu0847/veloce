@@ -1,5 +1,5 @@
 import { createServer } from 'node:http';
-import { readFileSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
+import { createReadStream, existsSync, readFileSync, statSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -40,6 +40,8 @@ const origin=siteOrigin?.origin??localOrigin;
 const behindProxy=process.env.VELOCE_PROXY_CONTAINER==='1';
 if(behindProxy && !siteOrigin)throw new Error('反向代理容器需要 SITE_ORIGIN');
 const bind = process.env.DEMO_CONTAINER === '1' || behindProxy || renderHosted ? '0.0.0.0' : '127.0.0.1';
+const windowsSetup=new URL('./dist/Veloce-Setup.exe',import.meta.url);
+const windowsDownload=URL.parse(process.env.VELOCE_WINDOWS_DOWNLOAD_URL||'');
 let workspaceStore;
 let db;
 if(databaseUrl){
@@ -301,23 +303,26 @@ async function dispatch(req,res){
     if(asset && req.method==='GET'){
       const [file,mime]=asset;
       res.writeHead(200,{'Content-Type':mime+'; charset=utf-8'});
+      if(file==='site.html'&&windowsDownload?.protocol!=='https:'&&!existsSync(windowsSetup)){
+        return res.end(readFileSync(new URL('./public/'+file,import.meta.url),'utf8')
+          .replace(/<a class="download"[^>]*>[^<]*<\/a>/,''));
+      }
       return res.end(readFileSync(new URL('./public/'+file,import.meta.url)));
     }
-    if(localAuth && path==='/downloads/Veloce-Desktop.exe' && req.method==='GET'){
-      if(siteOrigin){
-        let launcherOrigin;
-        try{launcherOrigin=readFileSync(new URL('./public/downloads/desktop.origin',import.meta.url),'utf8').trim();}
-        catch(error){if(error.code!=='ENOENT')throw error;}
-        requireRule(launcherOrigin===siteOrigin.origin,503,'請先建置適用於此網域的桌面版');
+    if(localAuth && ['/downloads/Veloce-Setup.exe','/downloads/Veloce-Desktop.exe'].includes(path) && req.method==='GET'){
+      if(windowsDownload?.protocol==='https:'){
+        res.writeHead(302,{Location:windowsDownload.href});
+        return res.end();
       }
-      let binary;
-      try{binary=readFileSync(new URL('./public/downloads/Veloce-Desktop.exe',import.meta.url));}
-      catch(error){if(error.code==='ENOENT')return json(res,{error:'桌面版尚未建置'},503);throw error;}
+      requireRule(existsSync(windowsSetup),404,'桌面版安裝檔尚未發佈');
+      const file=createReadStream(windowsSetup);
       res.writeHead(200,{
-        'Content-Type':'application/octet-stream','Content-Length':binary.length,
-        'Content-Disposition':'attachment; filename="Veloce-Desktop.exe"',
+        'Content-Type':'application/octet-stream','Content-Length':statSync(windowsSetup).size,
+        'Content-Disposition':'attachment; filename="Veloce-Setup.exe"',
       });
-      return res.end(binary);
+      res.on('close',()=>file.destroy());
+      file.on('error',()=>res.destroy());
+      return file.pipe(res);
     }
     if(req.method==='POST') requireRule(req.headers.origin===origin,403,'來源驗證失敗');
     if(path==='/api/auth' && req.method==='GET'){

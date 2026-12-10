@@ -138,6 +138,7 @@ test('本機身分：建立主帳戶、一次性邀請、子帳戶隔離與即�
   const child=spawn(process.execPath,['--import=data:text/javascript,'+encodeURIComponent(mockGraph),'server.mjs'],{
     cwd:new URL('./',import.meta.url),
     env:{...process.env,AUTH_MODE:'local',DEMO_TEST:'1',DEMO_PORT:String(port),TRANSLATION_APPROVED:'1',
+      VELOCE_WINDOWS_DOWNLOAD_URL:'https://downloads.example.test/Veloce-Setup.exe',
       GOOGLE_CLOUD_PROJECT:'test-project',GOOGLE_TRANSLATION_ACCESS_TOKEN:'translation-test-token',
       IG_WEBHOOK_ACCOUNT_ID:'123456',IG_WEBHOOK_USERNAME:'webhook_test',
       IG_WEBHOOK_VERIFY_TOKEN:'example-test-token-1234567890',IG_WEBHOOK_APP_SECRET:'test-only-secret',
@@ -154,16 +155,15 @@ test('本機身分：建立主帳戶、一次性邀請、子帳戶隔離與即�
   const primary={name:'Primary',email:'main@example.test',password:'fictitious-strong-pass! 1'};
   assert.deepEqual(await (await request('/api/auth')).json(),{mode:'local',needsSetup:true});
   assert.match(await (await request('/')).text(),/href="\/register"/);
-  assert.match(await (await request('/')).text(),/href="\/downloads\/Veloce-Desktop\.exe"/);
+  assert.match(await (await request('/')).text(),/href="\/downloads\/Veloce-Setup\.exe"/);
   for(const page of ['/register','/login','/invite','/dashboard']){
     const html=await request(page);
     assert.equal(html.status,200);
     assert.match(await html.text(),/src="\/app\.js"/);
   }
-  const download=await request('/downloads/Veloce-Desktop.exe');
-  assert.equal(download.status,200);
-  assert.match(download.headers.get('content-disposition'),/Veloce-Desktop\.exe/);
-  assert.equal(Buffer.from(await download.arrayBuffer()).subarray(0,2).toString(),'MZ');
+  const download=await fetch(origin+'/downloads/Veloce-Setup.exe',{redirect:'manual',signal});
+  assert.equal(download.status,302);
+  assert.equal(download.headers.get('location'),'https://downloads.example.test/Veloce-Setup.exe');
   assert.equal((await request('/api/setup',primary,undefined,'http://unrelated.example.test')).status,403);
   assert.equal((await request('/api/setup',{...primary,password:'short'})).status,400);
   const contenders=await Promise.all([request('/api/setup',primary),request('/api/setup',primary)]);

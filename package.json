@@ -1,8 +1,8 @@
 {
   "name": "social-inbox",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "description": "Veloce社群收件匣本機展示版",
+  "description": "Veloce 社群收件匣",
   "author": "Veloce",
   "main": "desktop.cjs",
   "engines": {
@@ -26,7 +26,12 @@
     "productName": "Veloce",
     "files": [
       "desktop.cjs",
-      "package.json"
+      "package.json",
+      "public/index.html",
+      "public/app.js",
+      "public/i18n.js",
+      "public/local-translation.mjs",
+      "public/style.css"
     ],
     "win": {
       "target": "nsis"
@@ -35,6 +40,7 @@
       "oneClick": false,
       "perMachine": false,
       "deleteAppDataOnUninstall": false
-    }
+    },
+    "artifactName": "Veloce-Setup.${ext}"
   }
 }
