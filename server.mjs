@@ -1,6 +1,7 @@
 import { createServer } from 'node:http';
 import { createReadStream, existsSync, readFileSync, statSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import { isReportDay, operations, reportDay, reportWorkbook, updateOperations } from './operations.mjs';
 import { resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { connectors, googleServiceAccountToken, googleTranslation, offlineTranslation } from './integrations.mjs';
@@ -405,6 +406,21 @@ async function dispatch(req,res){
       const term=url.searchParams.get('q')?.trim().toLocaleLowerCase().slice(0,120);
       const matches=term?db.conversations.filter(c=>authorized(user,accountFor(c)) && c.messages.some(m=>[m.text,m.translation,m.type].some(value=>value?.toLocaleLowerCase().includes(term)))).map(c=>c.id):[];
       return json(res,matches);
+    }
+    if(['/api/operations','/api/operations/export'].includes(path)){
+      requireRule(privileged(user),403,'只有主帳戶可以管理營運資料');
+      if(req.method==='POST'&&path==='/api/operations'){
+        updateOperations(db,await body(req),user,a=>authorized(user,a),requireRule,randomUUID());
+        await persist();
+        return json(res,{ok:true});
+      }
+      requireRule(req.method==='GET',405,'不支援此操作');
+      const day=url.searchParams.get('day')??reportDay(Date.now());
+      requireRule(isReportDay(day),400,'日期格式有誤');
+      const report=operations(db,a=>authorized(user,a)&&(!localAuth||a.mode==='receive'),day);
+      if(path==='/api/operations')return json(res,{...report,employeeAudit:db.audit.slice(-50).reverse()});
+      res.writeHead(200,{'Content-Type':'application/vnd.ms-excel; charset=utf-8','Content-Disposition':'attachment; filename="veloce-'+day+'.xml"','Cache-Control':'no-store'});
+      return res.end(reportWorkbook(report,Object.fromEntries(staff.map(person=>[person.id,person.name]))));
     }
     if(path==='/api/state' && req.method==='GET'){
       const accounts=db.accounts.filter(a=>authorized(user,a)).map(a=>igCanSend(a)?{...a,canSend:true}:a);

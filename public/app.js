@@ -161,13 +161,83 @@ function scheduleRead(){
     catch{}
   },850);
 }
+let operationsDate='', operationsReport;
+const operationsEndpoint=()=>'/api/operations'+(operationsDate?'?day='+encodeURIComponent(operationsDate):'');
+const usd=cents=>new Intl.NumberFormat('en-US',{style:'currency',currency:'USD'}).format(cents/100);
+function operationsPage(){
+  if(!operationsReport)return '<main class="secondary"><h1>營運管理</h1><p>載入營運資料…</p></main>';
+  const r=operationsReport;
+  const scope=page==='ads';
+  const table=(headers,rows)=>'<div class="ops-scroll"><table><thead><tr>'+headers.map(h=>'<th scope="col">'+h+'</th>').join('')+'</tr></thead><tbody>'+rows.map(row=>'<tr>'+row.map(v=>'<td>'+v+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>';
+  const options=r.accounts.map(a=>'<option value="'+esc(a.id)+'">'+userText(a.name)+'</option>').join('');
+  const convOptions=data.conversations.map(c=>'<option value="'+esc(c.id)+'">'+userText(getAccount(c.accountId)?.handle+' · '+c.name)+'</option>').join('');
+  const effective=r.rows.filter(row=>row.effective);
+  const counted=effective.filter(row=>r.accounts.some(a=>a.id===row.source&&a.hasData)).length;
+  const spend=r.accounts.reduce((sum,a)=>sum+a.spend,0);
+  const reportCards=[
+    ['收到的私訊',r.rows.reduce((sum,row)=>sum+row.messages,0)],['新增對話',r.rows.filter(row=>row.newChat).length],
+    ['有效新對話',effective.length],['平均取得成本',counted?usd(spend/counted):'—'],
+  ];
+  const workerRows=Object.entries(r.staff).map(([id,v])=>[userText(getStaff(id)?.name||id),v.count,Math.round(v.total/v.count/60000)+' 分鐘']);
+  const platforms=[...new Set(r.rows.map(item=>item.platform))];
+  const dashboard=`
+    <div class="ops-metrics">${reportCards.map(([label,value])=>`<article><span>${label}</span><strong>${value}</strong></article>`).join('')}</div>
+    <section><h2>平台比較</h2>${table(['平台','收到私訊','新增對話','有效新對話'],platforms.map(platform=>{
+      const rows=r.rows.filter(row=>row.platform===platform);
+      return [platform,rows.reduce((sum,row)=>sum+row.messages,0),rows.filter(row=>row.newChat).length,rows.filter(row=>row.effective).length];
+    }))}</section>
+    <section><h2>員工首次回覆</h2>${table(['員工','已回覆新對話','平均回覆時間'],workerRows)}</section>
+    <div class="ops-grid">
+      <section><h2>有效對話與廣告來源</h2><form data-operations="label">
+        <label>對話<select name="conversation" required><option value="">選擇對話</option>${convOptions}</select></label>
+        <label>來源廣告帳號<select name="source"><option value="">未標記</option>${options}</select></label>
+        <label>活動或廣告編號<input name="campaign" maxlength="100"></label>
+        <label><input type="checkbox" name="effective"> 列為有效對話</label><button class="send">儲存標記</button>
+      </form></section>
+      <section><h2>重複聯絡人</h2><form data-operations="contact">
+        <label>對話<select name="conversation" required><option value="">選擇對話</option>${convOptions}</select></label>
+        <label>同一聯絡人的另一則對話<select name="other" required><option value="">選擇對話</option>${convOptions}</select></label>
+        <label><input type="checkbox" name="remove"> 解除關聯</label><button class="send">儲存關聯</button>
+      </form><ul>${r.contacts.map(link=>`<li>${link.ids.map(id=>userText(data.conversations.find(c=>c.id===id)?.name||id)).join(' ↔ ')}</li>`).join('')}</ul></section>
+    </div>
+    <section><h2>對話明細</h2>${table(['對話','平台','私訊','有效新對話','來源','活動'],r.rows.map(row=>[
+      userText(row.name),row.platform,row.messages,row.effective?'是':'—',userText(r.accounts.find(a=>a.id===row.source)?.name||'—'),userText(row.campaign||'—')
+    ]))}</section>
+    <section><h2>員工操作紀錄</h2>${table(['時間','員工','操作','對象'],[...r.audit,...r.employeeAudit].sort((a,b)=>b.at-a.at).slice(0,50).map(item=>[
+      new Date(item.at).toLocaleString(), userText(getStaff(item.by)?.name||item.by||'系統'),
+      ({account:'更新廣告帳號',spend:'更新每日成效',label:'更新對話標記',contact:'更新聯絡人關聯',send:'送出回覆',complete:'歸檔',reopen:'移回收件匣','account-assignment':'分配社群帳號'})[item.action]||userText(item.action),userText(item.ref||item.conversationId||'')
+    ]))}</section>`;
+  const ads=`
+    <div class="ops-grid">
+      <section><h2>登錄廣告帳號</h2><form data-operations="account">
+        <label>平台<select name="platform"><option>Meta</option><option>TikTok</option></select></label>
+        <label>廣告帳號名稱<input name="name" required maxlength="100"></label>
+        <label>平台帳號編號<input name="externalId" required inputmode="numeric" pattern="[0-9]{3,32}"></label>
+        <label>每日預算上限（USD）<input name="budget" type="number" required min="0" max="10000000" step=".01" value="0"></label>
+        <button class="send">儲存帳號</button>
+      </form></section>
+      <section><h2>登錄每日素材成效</h2><form data-operations="spend">
+        <label>廣告帳號<select name="account" required><option value="">選擇帳號</option>${options}</select></label>
+        <label>素材名稱或編號<input name="creative" required maxlength="100"></label>
+        <label>當日花費（USD）<input name="spend" type="number" required min="0" max="10000000" step=".01"></label>
+        <label>平台成效數<input name="results" type="number" required min="0" max="1000000000" step="1"></label>
+        <button class="send">儲存成效</button>
+      </form></section>
+    </div>
+    <section><h2>每日消費</h2>${table(['廣告帳號','平台','當日花費','預算上限','提醒'],r.accounts.map(a=>[userText(a.name)+' · '+esc(a.externalId),a.platform,a.hasData?usd(a.spend):'—',a.budget?usd(a.budget):'—',[a.overBudget?'超出預算':'',a.anomaly?'高於近期平均兩倍':''].filter(Boolean).join('、')||'—']))}<p>異常提醒比較前七天已登錄日期，至少需要三天資料。</p></section>
+    <section><h2>素材成效排名</h2>${table(['素材','帳號','成效數','花費','每筆成效成本'],r.creatives.map(a=>[userText(a.creative),userText(r.accounts.find(x=>x.id===a.account)?.name),a.results,usd(a.spend),a.results?usd(a.spend/a.results):'—']))}</section>`;
+  return `<main class="secondary ops"><header class="accounts-heading"><div><h1>${scope?'廣告管理':'營運報表'}</h1><p>${scope?'廣告花費目前由管理員登錄。Meta 與 TikTok 廣告 API 尚未啟用。':'以 UTC+8 統計。取得成本以當日已登錄花費除以可歸因的有效新對話。'}</p></div>
+    <div class="ops-tools"><label>日期 <input id="operations-date" type="date" value="${esc(r.day)}"></label>${scope?'':'<button class="outline" data-act="operations-export">匯出 Excel</button>'}</div>
+    </header>${notice?`<p role="status">${userText(notice)}</p>`:''}${scope?ads:dashboard}</main>`;
+}
+
 function navigation(){
   return `<nav class="rail" aria-label="主要導覽"><button class="logo" title="Veloce 收件匣" aria-label="Veloce 收件匣" data-act="nav" data-value="inbox">${brandMark}</button>
-  <div class="rail-items">${[['inbox','inbox','收件匣'],['accounts','accounts','帳號'],['settings','gear','設定']].map(([value,glyph,label])=>`<button class="rail-button ${page===value?'selected':''}" data-act="nav" data-value="${value}" title="${label}" aria-label="${label}" ${page===value?'aria-current="page"':''}>${icon(glyph,21)}</button>`).join('')}</div>
+  <div class="rail-items">${[['inbox','inbox','收件匣'],['accounts','accounts','帳號'],['settings','gear','設定'],...(privileged()?[['ads','accounts','廣告管理'],['reports','download','營運報表']]:[])].map(([value,glyph,label])=>`<button class="rail-button ${page===value?'selected':''}" data-act="nav" data-value="${value}" title="${label}" aria-label="${label}" ${page===value?'aria-current="page"':''}>${icon(glyph,21)}</button>`).join('')}</div>
   <button class="profile" data-act="menu" data-value="profile" title="切換展示員工" aria-label="切換展示員工">${avatar(data.user.name,data.user.color,'small')}<i></i></button></nav>`;
 }
 function topbar(){
-  const title={inbox:'收件匣',accounts:'社群帳號',settings:'設定'}[page];
+  const title={inbox:'收件匣',accounts:'社群帳號',settings:'設定',ads:'廣告管理',reports:'營運報表'}[page];
   return `<header class="topbar"><div class="breadcrumb"><strong class="veloce-wordmark">Veloce</strong>${icon('right',13)}<span>${title}</span></div><div class="top-actions"><span class="demo-pill"><i></i> ${authConfig.mode==='local'?'本機工作區':'展示模式'}</span><span class="top-divider"></span><button class="user-chip" data-act="menu" data-value="profile">${avatar(data.user.name,data.user.color,'tiny')}<span>${userText(data.user.name)}</span>${icon('down',13)}</button></div></header>`;
 }
 function visibleRows(){
@@ -364,7 +434,7 @@ function render(bottom=false){
   const list=document.querySelector('#rows');
   if(list)listScroll=list.scrollTop;
   document.title=tr('Veloce 社群收件匣');
-  root.innerHTML=localize(navigation()+`<div class="workspace">${topbar()}${page==='inbox'?inbox():page==='accounts'?accountsPage():settingsPage()}</div>`+menuHtml());
+  root.innerHTML=localize(navigation()+`<div class="workspace">${topbar()}${page==='inbox'?inbox():page==='accounts'?accountsPage():page==='settings'?settingsPage():operationsPage()}</div>`+menuHtml());
   translateVisibleMessages();
   const newList=document.querySelector('#rows');
   if(newList)newList.scrollTop=listScroll;
@@ -431,6 +501,25 @@ root.addEventListener('input',e=>{
   if(el.id==='account-page-query'){accountQuery=el.value;document.querySelector('#account-table').innerHTML=localize(accountTable());}
 });
 root.addEventListener('submit',async e=>{
+  if(e.target.dataset.operations){
+    e.preventDefault();
+    const form=e.target, values=Object.fromEntries(new FormData(form));
+    values.action=form.dataset.operations;
+    values.day=operationsReport.day;
+    values.effective=!!values.effective;
+    values.remove=!!values.remove;
+    for(const key of ['budget','spend'])if(values[key]!==undefined)values[key]=Math.round(Number(values[key])*100);
+    if(values.results!==undefined)values.results=Number(values.results);
+    const button=form.querySelector('button');
+    button.disabled=true;
+    try{
+      await api('/api/operations',values);
+      operationsReport=await api(operationsEndpoint());
+      notice='已儲存營運資料';
+      render();
+    }catch(error){button.disabled=false;notice=error.message;render();}
+    return;
+  }
   if(e.target.id==='auth-form'){
     e.preventDefault();
     const form=e.target;
@@ -577,6 +666,18 @@ root.addEventListener('click',async e=>{
       await connect(value);return;
     }
     if(act==='account-assignment'){accountQuery=getAccount(detail.accountId).handle;page='accounts';}
+    if(act==='operations-export'){
+      const response=await fetch('/api/operations/export?day='+encodeURIComponent(operationsReport.day),{headers:token?{Authorization:'Bearer '+token}:{}});
+      if(!response.ok)throw new Error('無法匯出報表');
+      const url=URL.createObjectURL(await response.blob());
+      Object.assign(document.createElement('a'),{href:url,download:'veloce-'+operationsReport.day+'.xml'}).click();
+      setTimeout(()=>URL.revokeObjectURL(url),1000);
+      return;
+    }
+    if(act==='nav'&&['ads','reports'].includes(value)){
+      operationsReport=await api(operationsEndpoint());
+      page=value;notice='';render();return;
+    }
     if(act==='nav'){page=value;accountQuery='';notice='';if(value==='inbox')scheduleRead();if(value==='settings'&&authConfig.mode==='local'&&privileged()){await refresh();return;}}
     if(act==='open'){await open(value);return;}
     if(act==='filter'){
@@ -636,3 +737,21 @@ async function start(){
   }catch(error){authError=error.message;loginScreen();}
 }
 void start();
+
+root.addEventListener('change',async e=>{
+  if(e.target.id!=='operations-date'||!e.target.value)return;
+  try{
+    operationsDate=e.target.value;
+    operationsReport=await api(operationsEndpoint());
+    notice='';
+  }catch(error){notice=error.message;}
+  render();
+});
+root.addEventListener('change',e=>{
+  if(e.target.name!=='conversation'||e.target.form?.dataset.operations!=='label')return;
+  const form=e.target.form;
+  const label=operationsReport?.labels[e.target.value];
+  form.elements.source.value=label?.source||'';
+  form.elements.campaign.value=label?.campaign||'';
+  form.elements.effective.checked=!!label?.effective;
+});
