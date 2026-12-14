@@ -35,3 +35,10 @@
 本版本採 24 小時一般回覆視窗，單則最多 1,000 個字元。發送逾時或結果不明時，請從官方收件匣確認後再手動解除鎖定。Veloce 不會自動重送。撤下 `IG_SEND_ACCESS_TOKEN` 並重新部署，可以回到僅收訊模式。
 
 [Meta Unified Login](https://developers.facebook.com/documentation/instagram-platform/instagram-api-with-unified-login) · [Meta 回覆視窗](https://developers.facebook.com/docs/messenger-platform/send-messages/)
+## 從 Veloce 連接多個 Instagram 帳號
+
+1. 在現有 Meta App 開啟 Instagram 的 **API setup with Unified login**，使用同一個應用程式和 **System-user access token** 登入設定。確認設定允許 Instagram 資產及 `instagram_basic`、`instagram_manage_messages`。
+2. 在此登入設定加入正式重導網址 `https://veloce-inbox.onrender.com/oauth/instagram/callback`。Webhook 仍使用 `https://veloce-inbox.onrender.com/webhooks/instagram`，並訂閱 Instagram 物件的 `messages` 欄位。重導網址與 Webhook 是各自獨立的欄位。
+3. 在部署服務的 Environment 新增 `IG_META_APP_ID`（Meta 應用程式編號）、`IG_META_CONFIG_ID`（Unified Login 設定編號）和 `IG_TOKEN_ENCRYPTION_KEY`（32 個隨機位元組，寫成 64 位十六進位）。保留原本的 `IG_WEBHOOK_VERIFY_TOKEN` 和 `IG_WEBHOOK_APP_SECRET`，以及現有帳號的設定。加密金鑰須保留，以便部署後繼續讀取既有權杖。
+4. 用瀏覽器以主帳戶登入 Veloce，在「社群帳號」點「連接 Instagram」，於 Meta 選擇專業帳號並同意授權。回到 Veloce 後，點選要連接的帳號，再設定承接人。新帳號由系統訂閱 Webhook，權杖會加密儲存。
+5. 用另一個 Instagram 帳號對兩個已連接的帳號各發一則訊息，確認分別出現在對應收件匣，並用各自的承接人測試回覆。

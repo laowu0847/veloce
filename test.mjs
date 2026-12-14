@@ -8,6 +8,43 @@ import { connectors, googleServiceAccountToken, googleTranslation } from './inte
 
 import { openNeonWorkspace, newWorkspace } from './workspace-store.mjs';
 import { browserTranslation } from './public/local-translation.mjs';
+import { openInstagramToken, sealInstagramToken, unifiedInstagram } from './instagram-onboarding.mjs';
+
+test('Instagram Unified Login：使用同一應用程式查詢授權帳號並訂閱私訊',async()=>{
+  const calls=[];
+  const redirect='https://veloce.example.test/oauth/instagram/callback';
+  const client=unifiedInstagram({appId:'111',secret:'test-only-secret',configId:'222',redirect,transport:async(url,options)=>{
+    const request=new URL(url);
+    calls.push(request.pathname);
+    assert.equal(request.origin,'https://graph.facebook.com');
+    if(request.pathname.endsWith('/oauth/access_token')){
+      assert.equal(request.searchParams.get('redirect_uri'),redirect);
+      assert.equal(request.searchParams.get('code'),'example-code');
+      return Response.json({access_token:'test-token'});
+    }
+    assert.equal(options.headers.Authorization,'Bearer test-token');
+    if(request.pathname.endsWith('/assigned_instagram_accounts')){
+      if(request.searchParams.has('after'))return Response.json({data:[{id:'456',username:'second'}]});
+      return Response.json({data:[{id:'123',username:'first'}],paging:{next:'https://example.test/ignored',cursors:{after:'next'}}});
+    }
+    assert.equal(request.pathname,'/v27.0/456/subscribed_apps');
+    assert.equal(options.method,'POST');
+    assert.equal(request.searchParams.get('subscribed_fields'),'messages');
+    return Response.json({success:true});
+  }});
+  const url=new URL(client.authorizationUrl('test-state'));
+  assert.equal(url.searchParams.get('config_id'),'222');
+  assert.equal(url.searchParams.get('state'),'test-state');
+  const authorization=await client.authorize('example-code');
+  assert.deepEqual(authorization.accounts,[{id:'123',username:'first'},{id:'456',username:'second'}]);
+  await client.subscribe('456',authorization.token);
+  assert.equal(calls.length,4);
+  const key=Buffer.alloc(32,42);
+  const encrypted=sealInstagramToken(authorization.token,key,'456');
+  assert.notEqual(encrypted,authorization.token);
+  assert.equal(openInstagramToken(encrypted,key,'456'),authorization.token);
+  assert.equal(openInstagramToken(encrypted,key,'123'),null);
+});
 
 test('瀏覽器本機翻譯：首次下載，後續依原文語言自動翻譯',async()=>{
   const downloaded=new Set();

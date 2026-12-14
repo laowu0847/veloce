@@ -341,8 +341,20 @@ function chat(){
   </footer>
   ${showDetails?`<aside class="drawer"><div><h2>對話資料</h2><button class="icon-btn" data-act="details" aria-label="關閉對話資料">${icon('close')}</button></div><dl><dt>聯絡人</dt><dd>${userText(c.name)}</dd><dt>接收帳號</dt><dd>${a.platform} · ${userText(a.handle)}</dd><dt>負責人</dt><dd>${owner?userText(owner.name):'未指派'}</dd></dl><h3>操作紀錄</h3>${c.history.length?c.history.slice().reverse().map(item=>`<p>${clock(item.at)} · ${userText(getStaff(item.by)?.name)} · ${{send:'送出回覆',claim:'認領',assign:'轉交','account-assignment':'重新分配社群帳號',complete:'歸檔',reopen:'移回收件匣'}[item.action]}</p>`).join(''):'<p>尚無操作紀錄</p>'}</aside>`:''}</section>`;
 }
+let instagramChoices=[];
+const instagramDesktop=/Electron\//i.test(navigator.userAgent);
+function instagramConnectPanel(){
+  if(!privileged()||authConfig.mode!=='local')return '';
+  if(instagramDesktop)return '<p>請在瀏覽器開啟 Veloce 以連接 Instagram。</p>';
+  if(!data.instagramOnboarding)return '<p>Instagram 官方授權尚未設定。</p>';
+  if(!instagramChoices.length)return '';
+  return '<section><h2>選擇已授權的 Instagram 帳號</h2>'+instagramChoices.map(account=>
+    '<p><button class="send" data-act="instagram-connect" data-value="'+esc(account.id)+'">連接 '+userText('@'+account.username)+'</button></p>'
+  ).join('')+'</section>';
+}
 function accountsPage(){
-  return `<main class="secondary"><div class="accounts-heading"><div><h1>社群帳號</h1><p>${privileged()?'分配社群帳號給子帳戶，讓承接人直接處理該帳號的對話。':'查看你承接的社群帳號。'}</p></div>${authConfig.mode==='demo'?'<button class="send" data-act="menu" data-value="add-account">加入展示帳號</button>':''}</div>
+  return `<main class="secondary"><div class="accounts-heading"><div><h1>社群帳號</h1><p>${privileged()?'分配社群帳號給子帳戶，讓承接人直接處理該帳號的對話。':'查看你承接的社群帳號。'}</p></div>${authConfig.mode==='demo'?'<button class="send" data-act="menu" data-value="add-account">加入展示帳號</button>':privileged()&&data.instagramOnboarding&&!instagramDesktop?'<button class="send" data-act="instagram-start">連接 Instagram</button>':''}</div>
+    ${instagramConnectPanel()}
     ${notice?`<div class="notice account-notice" role="status">${esc(notice)}</div>`:''}
     <label class="search account-page-search">${icon('search')}<input id="account-page-query" type="search" aria-label="搜尋平台、帳號或別名" placeholder="搜尋平台、帳號或別名" value="${userText(accountQuery)}"></label><div id="account-table">${accountTable()}</div></main>`;
 }
@@ -661,11 +673,27 @@ root.addEventListener('click',async e=>{
   try{
     if(act==='login'||act==='switch'||act==='logout'){
       if(data&&selection)await flushDraft(composerKey(selection),selection).catch(()=>{});
-      if(act==='logout'){await api('/api/logout',{});events?.abort();token=null;sessionStorage.removeItem('inbox-session');data=null;inviteResult=null;managedMembers=[];profileDraft=null;profileStatus='';authView='login';page='inbox';if(authConfig.mode==='local')window.history.replaceState({},'', '/login');loginScreen();return;}
+      if(act==='logout'){await api('/api/logout',{});events?.abort();token=null;sessionStorage.removeItem('inbox-session');data=null;inviteResult=null;managedMembers=[];instagramChoices=[];profileDraft=null;profileStatus='';authView='login';page='inbox';if(authConfig.mode==='local')window.history.replaceState({},'', '/login');loginScreen();return;}
       selection=null;detail=null;history=[]; messageLimit=3; lastMessageCount=0;composerVersion=undefined;page='inbox';filter='全部';query='';accountFilter='';statusFilter='';mobileChat=false;notice='';
       await connect(value);return;
     }
     if(act==='account-assignment'){accountQuery=getAccount(detail.accountId).handle;page='accounts';}
+    if(act==='instagram-start'){
+      button.disabled=true;
+      try{location.assign((await api('/api/instagram/start',{})).url);}
+      catch(error){notice=error.message;render();}
+      return;
+    }
+    if(act==='instagram-connect'){
+      button.disabled=true;
+      try{
+        const result=await api('/api/instagram/connect',{id:value});
+        instagramChoices=result.remaining;
+        notice=tr('Instagram 帳號已連接');
+        await refresh();
+      }catch(error){notice=error.message;render();}
+      return;
+    }
     if(act==='operations-export'){
       const response=await fetch('/api/operations/export?day='+encodeURIComponent(operationsReport.day),{headers:token?{Authorization:'Bearer '+token}:{}});
       if(!response.ok)throw new Error('無法匯出報表');
@@ -733,7 +761,18 @@ async function start(){
     authConfig=await api('/api/auth');
     if(authConfig.mode==='local')authView=({'/register':'setup','/invite':'accept'})[location.pathname]??'login';
     const autologin=authConfig.mode==='demo'&&employees.some(([id])=>id===deepLink)?deepLink:undefined;
+    const instagramResult=new URL(location.href).searchParams.get('instagram');
     await connect(autologin);
+    if(instagramResult){
+      window.history.replaceState({},'', '/dashboard');
+      if(!data||!privileged())return;
+      page='accounts';
+      if(instagramResult==='select'){
+        try{instagramChoices=(await api('/api/instagram/accounts')).accounts;}
+        catch(error){notice=error.message;}
+      }else notice=tr(({expired:'Instagram 授權已逾時，請重新連接',cancelled:'Instagram 授權已取消',empty:'Meta 未回傳可連接的 Instagram 帳號',failed:'無法完成 Instagram 授權，請確認 Meta 設定'})[instagramResult]||'Instagram 授權已逾時，請重新連接');
+      render();
+    }
   }catch(error){authError=error.message;loginScreen();}
 }
 void start();

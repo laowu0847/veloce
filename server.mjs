@@ -2,6 +2,7 @@ import { createServer } from 'node:http';
 import { createReadStream, existsSync, readFileSync, statSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { isReportDay, operations, reportDay, reportWorkbook, updateOperations } from './operations.mjs';
+import { instagramId, instagramHandle, openInstagramToken, sealInstagramToken, unifiedInstagram } from './instagram-onboarding.mjs';
 import { resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { connectors, googleServiceAccountToken, googleTranslation, offlineTranslation } from './integrations.mjs';
@@ -192,13 +193,65 @@ const igAccount=process.env.IG_WEBHOOK_ACCOUNT_ID;
 const igUsername=process.env.IG_WEBHOOK_USERNAME;
 const igVerify=process.env.IG_WEBHOOK_VERIFY_TOKEN;
 const igSecret=process.env.IG_WEBHOOK_APP_SECRET;
-const igEnabled=localAuth&&/^\d{1,32}$/.test(igAccount||'')&&/^@?[a-z0-9._]{1,30}$/i.test(igUsername||'')&&igVerify?.length>=24&&!!igSecret;
+const igEnabled=localAuth&&igVerify?.length>=24&&!!igSecret;
+const legacyInstagram=instagramId(igAccount)&&instagramHandle(igUsername?.replace(/^@/,''));
 const igSendToken=process.env.IG_SEND_ACCESS_TOKEN?.trim();
-const igCanSend=account=>igEnabled&&!!igSendToken&&account.mode==='receive'&&account.platform==='Instagram'&&account.providerId===igAccount;
+const igTokenKey=/^[a-f0-9]{64}$/i.test(process.env.IG_TOKEN_ENCRYPTION_KEY||'')?Buffer.from(process.env.IG_TOKEN_ENCRYPTION_KEY,'hex'):null;
+const igAppId=process.env.IG_META_APP_ID, igConfigId=process.env.IG_META_CONFIG_ID;
+const igCallback='/oauth/instagram/callback';
+const igOnboarding=igEnabled&&siteOrigin&&igTokenKey&&instagramId(igAppId)&&instagramId(igConfigId)
+  ?unifiedInstagram({appId:igAppId,secret:igSecret,configId:igConfigId,redirect:origin+igCallback})
+  :null;
+const igPending=new Map();
+const igCredential=id=>db.instagramCredentials?.[id];
+const instagramToken=account=>{
+  if(!igEnabled||account.mode!=='receive'||account.platform!=='Instagram')return null;
+  const auth=igCredential(account.providerId);
+  if(auth&&igTokenKey&&(!auth.expiresAt||auth.expiresAt>Date.now())){
+    return openInstagramToken(auth.sealed,igTokenKey,account.providerId);
+  }
+  return legacyInstagram&&account.providerId===igAccount?igSendToken:null;
+};
+const igCanSend=account=>!!instagramToken(account);
 const nextId=items=>String(items.reduce((max,item)=>Math.max(max,Number(item.id)),0)+1);
 
+function findInstagram(id){
+  return db.accounts.find(item=>item.platform==='Instagram'&&item.providerId===id);
+}
+function addInstagram(id,username,user){
+  const account={id:nextId(db.accounts),platform:'Instagram',providerId:id,handle:'@'+username,alias:'',mode:'receive',assignee:user.id,sampleOnly:false};
+  db.accounts.push(account);
+  return account;
+}
+function pendingInstagram(req){
+  const flow=igPending.get(sessionToken(req));
+  return flow?.expires>Date.now()?flow:null;
+}
+async function instagramCallback(req,res,url){
+  const finish=result=>{
+    res.writeHead(303,{Location:'/dashboard?instagram='+result,'Cache-Control':'no-store'});
+    return res.end();
+  };
+  const state=url.searchParams.get('state');
+  const match=state&&[...igPending].find(([,flow])=>flow.state===state&&flow.expires>Date.now());
+  if(!igOnboarding||!match)return finish('expired');
+  const [sessionId,flow]=match;
+  delete flow.state;
+  const session=sessions.get(sessionId);
+  if(!session||session.expires<Date.now()||session.user.disabled||!privileged(session.user))return finish('expired');
+  const code=url.searchParams.get('code');
+  if(url.searchParams.has('error')||!code||code.length>4096)return finish('cancelled');
+  try{
+    const authorization=await igOnboarding.authorize(code);
+    if(igPending.get(sessionId)!==flow)return finish('expired');
+    Object.assign(flow,authorization);
+    return finish(authorization.accounts.length?'select':'empty');
+  }catch{return finish('failed');}
+}
+
 async function sendInstagram(user,c,account,{text},draftKey,requestKey){
-  requireRule(igCanSend(account)&&/^\d{1,32}$/.test(c.providerParticipant||''),409,'Instagram 回覆設定尚未完成');
+  const token=instagramToken(account);
+  requireRule(token&&instagramId(c.providerParticipant),409,'Instagram 回覆設定尚未完成');
   requireRule([...text].length<=1000,400,'Instagram 回覆最多 1000 個字元');
   const m={id:randomUUID(),direction:'out',text,by:user.id,at:Date.now(),accountId:account.id,status:'unknown'};
   const action={messageId:m.id,status:'unknown'};
@@ -208,7 +261,7 @@ async function sendInstagram(user,c,account,{text},draftKey,requestKey){
   c.version++;
   await persist();
   const delivery=await connectors.InstagramUnified.sendText({
-    account:account.providerId,version:'v27.0',token:igSendToken,recipient:c.providerParticipant,text,
+    account:account.providerId,version:'v27.0',token,recipient:c.providerParticipant,text,
   });
   if(delivery.state==='failed'){
     c.messages.pop();
@@ -253,21 +306,21 @@ async function receiveInstagram(req,res,url){
   let payload;
   try{payload=JSON.parse(raw.toString('utf8'));}
   catch{requireRule(false,400,'無法讀取資料');}
-  const events=connectors.Instagram.parse(payload).filter(event=>event.account===igAccount&&event.direction==='in'&&event.participant!==igAccount);
+  const events=connectors.Instagram.parse(payload).filter(event=>instagramId(event.account)&&event.direction==='in'&&event.participant!==event.account);
   if(!events.length)return json(res,{ok:true});
   return withState(async()=>{
     requireRule(!storageFault,503,'工作區資料庫暫時無法儲存');
     const primary=staff.find(person=>privileged(person)&&!person.disabled);
     requireRule(primary,503,'請先建立主帳戶');
-    let account=db.accounts.find(item=>item.platform==='Instagram'&&item.providerId===igAccount);
-    if(!account){
-      account={id:nextId(db.accounts),platform:'Instagram',providerId:igAccount,handle:'@'+igUsername.replace(/^@/,''),alias:'',mode:'receive',assignee:primary.id,sampleOnly:false};
-      db.accounts.push(account);
-    }
-    let changed=false;
+    const changed=new Set();
     for(const event of events){
-      const key='instagram/'+igAccount+'/'+event.id;
+      const id=event.account;
+      const legacy=legacyInstagram&&id===igAccount;
+      if(!legacy&&!igCredential(id))continue;
+      const key='instagram/'+id+'/'+event.id;
       if(db.events[key])continue;
+      const account=findInstagram(id)||(legacy?addInstagram(id,igUsername.replace(/^@/,''),primary):null);
+      if(!account)continue;
       const at=Number.isFinite(event.time)&&event.time>0&&event.time<=Date.now()+60000?event.time:Date.now();
       let c=db.conversations.find(item=>item.accountId===account.id&&item.providerParticipant===event.participant);
       if(!c){
@@ -282,9 +335,9 @@ async function receiveInstagram(req,res,url){
       c.version++;
       if(c.state==='done')c.state=c.owner?'active':'new';
       db.events[key]=message.id;
-      changed=true;
+      changed.add(account.id);
     }
-    if(changed)await commit([account.id]);
+    if(changed.size)await commit([...changed]);
     return json(res,{ok:true});
   });
 }
@@ -299,6 +352,7 @@ async function dispatch(req,res){
     if(path==='/healthz' && req.method==='GET')return json(res,{status:storageFault?'unavailable':'ok'},storageFault?503:200);
     if(siteOrigin)requireRule(req.headers.host===siteOrigin.host,421,'網站來源不符');
     if(path===instagramWebhookPath)return await receiveInstagram(req,res,url);
+    if(path===igCallback&&req.method==='GET')return await instagramCallback(req,res,url);
     if(path.startsWith('/api/'))requireRule(!storageFault,503,'工作區資料庫暫時無法儲存');
     const asset=(localAuth?Object.getOwnPropertyDescriptor(websiteAssets,path)?.value:null) || Object.getOwnPropertyDescriptor(assets,path)?.value;
     if(asset && req.method==='GET'){
@@ -344,9 +398,39 @@ async function dispatch(req,res){
     }
     const user=current(req);
     requireRule(user,401,'請選擇展示員工');
+    if(path.startsWith('/api/instagram/')){
+      requireRule(privileged(user),403,'只有主帳戶可以連接 Instagram');
+      requireRule(igOnboarding,503,'尚未設定 Instagram 官方授權');
+      const sessionId=sessionToken(req);
+      if(path==='/api/instagram/start'&&req.method==='POST'){
+        for(const [id,flow] of igPending)if(flow.expires<=Date.now()||!sessions.has(id))igPending.delete(id);
+        const state=randomUUID();
+        igPending.set(sessionId,{state,expires:Date.now()+10*60*1000});
+        return json(res,{url:igOnboarding.authorizationUrl(state)});
+      }
+      const flow=pendingInstagram(req);
+      requireRule(flow?.accounts,409,'Instagram 授權已逾時，請重新連接');
+      if(path==='/api/instagram/accounts'&&req.method==='GET')return json(res,{accounts:flow.accounts});
+      if(path==='/api/instagram/connect'&&req.method==='POST'){
+        const {id}=await body(req);
+        const selected=flow.accounts.find(account=>account.id===id);
+        requireRule(selected,400,'請選擇 Meta 已授權的帳號');
+        try{await igOnboarding.subscribe(id,flow.token);}
+        catch{requireRule(false,502,'Meta 無法訂閱此帳號的私訊，請確認訊息權限');}
+        const account=findInstagram(id)||addInstagram(id,selected.username,user);
+        account.handle='@'+selected.username;
+        db.instagramCredentials??={};
+        db.instagramCredentials[id]={sealed:sealInstagramToken(flow.token,igTokenKey,id),expiresAt:flow.expiresAt};
+        await commit([account.id]);
+        flow.accounts=flow.accounts.filter(account=>account.id!==id);
+        return json(res,{account,remaining:flow.accounts});
+      }
+      requireRule(false,404,'找不到此功能');
+    }
     if(path==='/api/logout' && req.method==='POST'){
       const token=sessionToken(req);
       sessions.delete(token);
+      igPending.delete(token);
       for(const watcher of watchers) if(watcher.token===token) watcher.res.end();
       return json(res,{});
     }
@@ -429,7 +513,7 @@ async function dispatch(req,res){
         const seen=db.read[user.id]?.[c.id]||0;
         return {...summary,unread:messages.slice(seen).filter(m=>m.direction==='in').length,last:messages.at(-1),blocked:block(c)};
       });
-      return json(res,{user:publicMember(user),staff:staff.map(person=>({...publicMember(person),disabled:!!person.disabled})),accounts,conversations,platforms,large:db.large,language:db.language,liveTranslation});
+      return json(res,{user:publicMember(user),staff:staff.map(person=>({...publicMember(person),disabled:!!person.disabled})),accounts,conversations,platforms,large:db.large,language:db.language,liveTranslation,instagramOnboarding:!!igOnboarding});
     }
     if(path==='/api/accounts' && req.method==='POST'){
       requireRule(!localAuth,403,'展示帳號僅供展示模式使用');
