@@ -231,13 +231,45 @@ function operationsPage(){
     </header>${notice?`<p role="status">${userText(notice)}</p>`:''}${scope?ads:dashboard}</main>`;
 }
 
+let instagramAds;
+const adNumber=amount=>new Intl.NumberFormat('en-US',{style:'currency',currency:'USD'}).format(amount/100);
+function instagramAdsPage(){
+  const model=instagramAds;
+  return `<main class="secondary ops"><header><h1>Instagram 私訊廣告</h1><p>廣告目的地為 Instagram Direct。先建立暫停的廣告，確認總預算後再啟用。</p></header>
+    ${notice?`<p role="status">${userText(notice)}</p>`:''}
+    ${!model?.configured?'<section><p>尚未設定 Meta 廣告授權。</p></section>':!model.accounts.length?'<section><p>請先在「社群帳號」連接可收發私訊的 Instagram 帳號。</p></section>':`
+      <section><h2>建立暫停廣告</h2><form id="instagram-ad-form" class="ops-grid">
+        <label>Instagram 帳號<select name="instagram" required>${model.accounts.map(account=>`<option value="${esc(account.id)}">${userText(account.handle)}</option>`).join('')}</select></label>
+        <label>Meta 廣告帳號 ID（USD）<input name="account" inputmode="numeric" required pattern="[0-9]{3,32}"></label>
+        <label>綁定的 Facebook 粉絲專頁 ID<input name="page" inputmode="numeric" required pattern="[0-9]{3,32}"></label>
+        <label>廣告名稱<input name="name" maxlength="100" required></label>
+        <label>投放國家代碼<input name="countries" placeholder="US" required></label>
+        <label>總預算（USD）<input name="budget" type="number" min="1" max="1000000" step=".01" required></label>
+        <label>結束時間（此電腦時區）<input name="end" type="datetime-local" required></label>
+        <label>廣告圖片（JPG 或 PNG，最多 4 MB）<input name="image" type="file" accept="image/jpeg,image/png" required></label>
+        <label>廣告文案<textarea name="message" maxlength="1000" required></textarea></label>
+        <label><input name="standard" type="checkbox" required> 此廣告適用一般類別</label>
+        <button class="send">送到 Meta 並保持暫停</button>
+      </form></section>`}
+    <section><h2>廣告紀錄</h2>${model?.ads.length?model.ads.map(ad=>`<article class="ops-ad">
+      <strong>${userText(ad.name)}</strong><p>${userText(ad.handle)} · ${adNumber(ad.budget)} · ${esc(ad.countries.join(', '))} · ${esc(new Date(ad.end).toLocaleString())}</p>
+      <p>${({paused:'已暫停',submitted:'已送出啟用',creating:'建立中',rejected:'Meta 拒絕',unknown:'待核對',activating:'啟用中',pausing:'暫停中'})[ad.state]||''}
+      ${ad.metaStatus?' · '+userText(ad.metaStatus):''} ${ad.ids.ad?' · 廣告 ID '+esc(ad.ids.ad):''}</p>
+      ${ad.error?`<p>${userText(ad.error)}</p>`:''}
+      ${ad.state==='paused'&&ad.ids.ad?`<button class="send" data-act="ig-ad-activate" data-value="${esc(ad.id)}">確認啟用投放</button>`:''}
+      ${ad.ids.campaign&&ad.state!=='paused'?`<button class="outline" data-act="ig-ad-pause" data-value="${esc(ad.id)}">暫停投放</button>`:''}
+      ${ad.ids.ad?`<button class="outline" data-act="ig-ad-status" data-value="${esc(ad.id)}">查詢 Meta 狀態</button>`:''}
+    </article>`).join(''):'<p>尚無廣告。</p>'}</section>
+  </main>`;
+}
+
 function navigation(){
   return `<nav class="rail" aria-label="主要導覽"><button class="logo" title="Veloce 收件匣" aria-label="Veloce 收件匣" data-act="nav" data-value="inbox">${brandMark}</button>
-  <div class="rail-items">${[['inbox','inbox','收件匣'],['accounts','accounts','帳號'],['settings','gear','設定'],...(privileged()?[['ads','accounts','廣告管理'],['reports','download','營運報表']]:[])].map(([value,glyph,label])=>`<button class="rail-button ${page===value?'selected':''}" data-act="nav" data-value="${value}" title="${label}" aria-label="${label}" ${page===value?'aria-current="page"':''}>${icon(glyph,21)}</button>`).join('')}</div>
+  <div class="rail-items">${[['inbox','inbox','收件匣'],['accounts','accounts','帳號'],['settings','gear','設定'],...(privileged()?[['ads','accounts','廣告管理'],['instagramAds','spark','Instagram 私訊廣告'],['reports','download','營運報表']]:[])].map(([value,glyph,label])=>`<button class="rail-button ${page===value?'selected':''}" data-act="nav" data-value="${value}" title="${label}" aria-label="${label}" ${page===value?'aria-current="page"':''}>${icon(glyph,21)}</button>`).join('')}</div>
   <button class="profile" data-act="menu" data-value="profile" title="切換展示員工" aria-label="切換展示員工">${avatar(data.user.name,data.user.color,'small')}<i></i></button></nav>`;
 }
 function topbar(){
-  const title={inbox:'收件匣',accounts:'社群帳號',settings:'設定',ads:'廣告管理',reports:'營運報表'}[page];
+  const title={inbox:'收件匣',accounts:'社群帳號',settings:'設定',ads:'廣告管理',instagramAds:'Instagram 私訊廣告',reports:'營運報表'}[page];
   return `<header class="topbar"><div class="breadcrumb"><strong class="veloce-wordmark">Veloce</strong>${icon('right',13)}<span>${title}</span></div><div class="top-actions"><span class="demo-pill"><i></i> ${authConfig.mode==='local'?'本機工作區':'展示模式'}</span><span class="top-divider"></span><button class="user-chip" data-act="menu" data-value="profile">${avatar(data.user.name,data.user.color,'tiny')}<span>${userText(data.user.name)}</span>${icon('down',13)}</button></div></header>`;
 }
 function visibleRows(){
@@ -446,7 +478,7 @@ function render(bottom=false){
   const list=document.querySelector('#rows');
   if(list)listScroll=list.scrollTop;
   document.title=tr('Veloce 社群收件匣');
-  root.innerHTML=localize(navigation()+`<div class="workspace">${topbar()}${page==='inbox'?inbox():page==='accounts'?accountsPage():page==='settings'?settingsPage():operationsPage()}</div>`+menuHtml());
+  root.innerHTML=localize(navigation()+`<div class="workspace">${topbar()}${page==='inbox'?inbox():page==='accounts'?accountsPage():page==='settings'?settingsPage():page==='instagramAds'?instagramAdsPage():operationsPage()}</div>`+menuHtml());
   translateVisibleMessages();
   const newList=document.querySelector('#rows');
   if(newList)newList.scrollTop=listScroll;
@@ -513,6 +545,34 @@ root.addEventListener('input',e=>{
   if(el.id==='account-page-query'){accountQuery=el.value;document.querySelector('#account-table').innerHTML=localize(accountTable());}
 });
 root.addEventListener('submit',async e=>{
+  if(e.target.id==='instagram-ad-form'){
+    e.preventDefault();
+    const form=e.target;
+    const values=Object.fromEntries(new FormData(form));
+    const button=form.querySelector('button');
+    button.disabled=true;
+    try{
+      if(values.image.size>4*1024*1024||!['image/jpeg','image/png'].includes(values.image.type))throw new Error('請選擇 4 MB 以內的 JPG 或 PNG');
+      const encoded=await new Promise((resolve,reject)=>{
+        const reader=new FileReader();
+        reader.onload=()=>resolve(String(reader.result).split(',')[1]);
+        reader.onerror=reject;
+        reader.readAsDataURL(values.image);
+      });
+      form.dataset.requestId??=crypto.randomUUID();
+      const {ad}=await api('/api/instagram-ads',{...values,id:form.dataset.requestId,action:'create',standard:!!values.standard,image:encoded,budget:Math.round(Number(values.budget)*100),end:new Date(values.end).toISOString()});
+      notice=ad.state==='paused'?'已在 Meta 建立暫停廣告':ad.error||'請檢查廣告紀錄';
+      instagramAds=await api('/api/instagram-ads');
+      render();
+    }catch(error){
+      notice=error.message||'無法讀取圖片';
+      const status=root.querySelector('.ops header');
+      let message=root.querySelector('.ops [role=status]');
+      if(!message){message=document.createElement('p');message.setAttribute('role','status');status?.after(message);}
+      message.textContent=notice;
+    }finally{button.disabled=false;}
+    return;
+  }
   if(e.target.dataset.operations){
     e.preventDefault();
     const form=e.target, values=Object.fromEntries(new FormData(form));
@@ -693,6 +753,20 @@ root.addEventListener('click',async e=>{
         await refresh();
       }catch(error){notice=error.message;render();}
       return;
+    }
+    if(act==='nav'&&value==='instagramAds'){
+      instagramAds=await api('/api/instagram-ads');
+      page=value;notice='';render();return;
+    }
+    if(act.startsWith('ig-ad-')){
+      const action=act.slice(6);
+      const ad=instagramAds.ads.find(item=>item.id===value);
+      if(!ad)return;
+      if(action==='activate'&&!window.confirm('啟用「'+ad.name+'」？總預算 '+adNumber(ad.budget)+'，結束時間 '+new Date(ad.end).toLocaleString()+'。Meta 核准後可能開始花費。'))return;
+      button.disabled=true;
+      const result=await api('/api/instagram-ads',{action,id:value,confirm:action==='activate'});
+      instagramAds.ads=instagramAds.ads.map(item=>item.id===value?result.ad:item);
+      notice=result.ad.error||'';render();return;
     }
     if(act==='operations-export'){
       const response=await fetch('/api/operations/export?day='+encodeURIComponent(operationsReport.day),{headers:token?{Authorization:'Bearer '+token}:{}});

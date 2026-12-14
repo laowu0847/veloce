@@ -9,6 +9,46 @@ import { connectors, googleServiceAccountToken, googleTranslation } from './inte
 import { openNeonWorkspace, newWorkspace } from './workspace-store.mjs';
 import { browserTranslation } from './public/local-translation.mjs';
 import { openInstagramToken, sealInstagramToken, unifiedInstagram } from './instagram-onboarding.mjs';
+import { metaInstagramAds, validateInstagramAd } from './instagram-ads.mjs';
+
+test('Instagram 私訊廣告：廣告組合保持暫停，啟用前核對 Meta 的預算與目的地',async()=>{
+  const now=Date.now();
+  const input=validateInstagramAd({account:'123',page:'456',name:'Test',message:'Hello',countries:'us, US',
+    budget:2500,end:new Date(now+86400000).toISOString(),image:Buffer.from('fake png bytes').toString('base64'),standard:true},now);
+  assert.deepEqual(input.countries,['US']);
+  assert.equal(validateInstagramAd({...input,countries:'US',standard:false},now),null);
+  const ids={}, calls=[];
+  let metaBudget=input.budget;
+  const ads=metaInstagramAds('test-marketing-token',{transport:async(url,options)=>{
+    const path=new URL(url).pathname.split('/').at(-1);
+    calls.push(path);
+    assert.equal(options.headers.Authorization,'Bearer test-marketing-token');
+    if(options.method==='GET')return Response.json({
+      act_123:{account_status:1,currency:'USD'},456:{instagram_business_account:{id:'789'}},
+      101:{status:'PAUSED'},102:{lifetime_budget:metaBudget,end_time:input.end,campaign_id:'101',destination_type:'INSTAGRAM_DIRECT'},
+      104:{adset_id:'102'},
+    }[path]);
+    if(['campaigns','adsets','ads'].includes(path))assert.equal(options.body.get('status'),'PAUSED');
+    if(path==='adsets'){
+      assert.equal(options.body.get('destination_type'),'INSTAGRAM_DIRECT');
+      assert.equal(options.body.get('lifetime_budget'),'2500');
+    }
+    if(path==='adcreatives'){
+      const creative=JSON.parse(options.body.get('object_story_spec'));
+      assert.equal(creative.instagram_user_id,'789');
+      assert.equal(creative.link_data.call_to_action.type,'INSTAGRAM_MESSAGE');
+    }
+    if(path==='adimages')return Response.json({images:{upload:{hash:'example-hash'}}});
+    return Response.json({id:({campaigns:'101',adsets:'102',adcreatives:'103',ads:'104'})[path]});
+  }});
+  await ads.verify(input,'789');
+  await ads.createPaused(input,'789','@example',(kind,id)=>{ids[kind]=id;});
+  assert.deepEqual(calls.slice(2),['adimages','campaigns','adsets','adcreatives','ads']);
+  assert.deepEqual(ids,{campaign:'101',adset:'102',creative:'103',ad:'104'});
+  await ads.verifyActivation({ids,budget:input.budget,end:input.end});
+  metaBudget++;
+  await assert.rejects(ads.verifyActivation({ids,budget:input.budget,end:input.end}),{status:409});
+});
 
 test('Instagram Unified Login：使用同一應用程式查詢授權帳號並訂閱私訊',async()=>{
   const calls=[];

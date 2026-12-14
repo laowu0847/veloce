@@ -3,6 +3,7 @@ import { createReadStream, existsSync, readFileSync, statSync, writeFileSync, re
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { isReportDay, operations, reportDay, reportWorkbook, updateOperations } from './operations.mjs';
 import { instagramId, instagramHandle, openInstagramToken, sealInstagramToken, unifiedInstagram } from './instagram-onboarding.mjs';
+import { metaInstagramAds, validateInstagramAd } from './instagram-ads.mjs';
 import { resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { connectors, googleServiceAccountToken, googleTranslation, offlineTranslation } from './integrations.mjs';
@@ -90,7 +91,7 @@ const current = req => {
 let storageFault=false;
 let stateQueue=Promise.resolve();
 function withState(task){
-  if(!workspaceStore&&!igEnabled)return task();
+  if(!workspaceStore&&!igEnabled&&!metaAds)return task();
   const pending=stateQueue.then(task);
   stateQueue=pending.catch(()=>{});
   return pending;
@@ -144,9 +145,10 @@ function revokeSessions(user){
   for(const [token,session] of sessions)if(session.user.id===user.id){tokens.add(token);sessions.delete(token);}
   for(const watcher of watchers)if(tokens.has(watcher.token))watcher.res.end();
 }
-async function body(req){
+async function body(req,limit=32768){
   let input='';
-  for await (const chunk of req) {input+=chunk;requireRule(input.length<=32768,413,'內容過長');}
+  req.setEncoding('utf8');
+  for await (const chunk of req) {input+=chunk;requireRule(input.length<=limit,413,'內容過長');}
   try {return JSON.parse(input||'{}');} catch {requireRule(false,400,'無法讀取資料');}
 }
 function audit(user,c,action){
@@ -213,6 +215,8 @@ const instagramToken=account=>{
   return legacyInstagram&&account.providerId===igAccount?igSendToken:null;
 };
 const igCanSend=account=>!!instagramToken(account);
+const metaAdsToken=localAuth&&process.env.META_ADS_ACCESS_TOKEN?.trim();
+const metaAds=metaAdsToken?metaInstagramAds(metaAdsToken):null;
 const nextId=items=>String(items.reduce((max,item)=>Math.max(max,Number(item.id)),0)+1);
 
 function findInstagram(id){
@@ -491,6 +495,75 @@ async function dispatch(req,res){
       const matches=term?db.conversations.filter(c=>authorized(user,accountFor(c)) && c.messages.some(m=>[m.text,m.translation,m.type].some(value=>value?.toLocaleLowerCase().includes(term)))).map(c=>c.id):[];
       return json(res,matches);
     }
+    if(path==='/api/instagram-ads'){
+      requireRule(privileged(user),403,'只有主帳戶可以管理 Instagram 廣告');
+      const ads=db.instagramAds??=[];
+      if(req.method==='GET'){
+        const accounts=db.accounts.filter(a=>a.platform==='Instagram'&&igCanSend(a)).map(({id,handle})=>({id,handle}));
+        return json(res,{configured:!!metaAds,accounts,ads:ads.slice(-100).reverse()});
+      }
+      requireRule(req.method==='POST',405,'不支援此操作');
+      requireRule(metaAds,503,'尚未設定 Meta 廣告授權');
+      const values=await body(req,5700000);
+      if(values.action==='create'){
+        requireRule(typeof values.id==='string'&&/^[a-f0-9-]{36}$/.test(values.id),400,'缺少廣告請求識別碼');
+        const existing=ads.find(ad=>ad.id===values.id);
+        if(existing)return json(res,{ad:existing});
+        const input=validateInstagramAd(values);
+        const account=findAccount(values.instagram);
+        requireRule(input&&account?.platform==='Instagram'&&igCanSend(account),400,'請檢查廣告資料及 Instagram 收發權限');
+        await metaAds.verify(input,account.providerId);
+        const ad={id:values.id,name:input.name,handle:account.handle,instagram:account.id,adAccount:input.account,budget:input.budget,
+          end:input.end,countries:input.countries,by:user.id,at:Date.now(),state:'creating',ids:{}};
+        ads.push(ad);
+        await persist();
+        try{
+          await metaAds.createPaused(input,account.providerId,account.handle,async (kind,id)=>{
+            ad.ids[kind]=id;
+            await persist();
+          });
+          ad.state='paused';
+        }catch(error){
+          ad.state=error.status===422?'rejected':'unknown';
+          ad.error=error.status===422?error.message:'建立結果待確認，請到 Meta 廣告管理員核對';
+        }
+        await persist();
+        return json(res,{ad});
+      }
+      const ad=ads.find(item=>item.id===values.id);
+      requireRule(ad,404,'找不到廣告');
+      if(values.action==='status'){
+        requireRule(ad.ids.ad,409,'此廣告尚無 Meta 編號');
+        const status=await metaAds.status(ad.ids);
+        ad.metaStatus=status.effective_status||status.status||'UNKNOWN';
+      }else if(values.action==='activate'||values.action==='pause'){
+        const activate=values.action==='activate';
+        if(activate){
+          requireRule(values.confirm===true&&ad.state==='paused'&&ad.ids.ad&&Date.parse(ad.end)>Date.now(),409,'請確認暫停中的廣告及投放期限');
+          const instagram=findAccount(ad.instagram);
+          requireRule(instagram&&igCanSend(instagram),409,'請先恢復此 Instagram 帳號的私訊回覆權限');
+          await metaAds.verifyActivation(ad);
+        }
+        requireRule(ad.ids.campaign,409,'此廣告沒有已確認的行銷活動');
+        ad.state=activate?'activating':'pausing';
+        await persist();
+        try{
+          if(activate){
+            await metaAds.setStatus(ad.ids.ad,'ACTIVE');
+            await metaAds.setStatus(ad.ids.adset,'ACTIVE');
+          }
+          await metaAds.setStatus(ad.ids.campaign,activate?'ACTIVE':'PAUSED');
+          ad.state=activate?'submitted':'paused';
+          delete ad.error;
+          delete ad.metaStatus;
+        }catch(error){
+          ad.state='unknown';
+          ad.error=error.status===422?error.message:'狀態待確認，請到 Meta 廣告管理員核對';
+        }
+      }else requireRule(false,400,'不支援此操作');
+      await persist();
+      return json(res,{ad});
+    }
     if(['/api/operations','/api/operations/export'].includes(path)){
       requireRule(privileged(user),403,'只有主帳戶可以管理營運資料');
       if(req.method==='POST'&&path==='/api/operations'){
@@ -668,7 +741,7 @@ async function dispatch(req,res){
   }
 }
 export const server=createServer({requestTimeout:15000,headersTimeout:10000,connectionsCheckingInterval:5000},(req,res)=>{
-  if((workspaceStore||igEnabled) && req.url.startsWith('/api/'))void withState(()=>dispatch(req,res));
+  if((workspaceStore||igEnabled||metaAds) && req.url.startsWith('/api/'))void withState(()=>dispatch(req,res));
   else void dispatch(req,res);
 });
 server.listen(port,bind,()=>{
